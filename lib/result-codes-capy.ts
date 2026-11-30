@@ -13,7 +13,7 @@ export const CAPY_RESULT_CODES = {
   APPROVAL_RECORD_INVALID: {
     anchor: 'approval-record-invalid',
     summary: 'an approval row is missing a required field, holds a value outside its enum, or exceeds a length cap',
-    fix: 'rerun gstack-approvals add with every required flag (--ask, --words, --scope, --by) inside the caps it names; nothing was written',
+    fix: 'rerun the command this line names with the flag its detail names, inside its caps (gstack-approvals --help lists each command\'s flags); nothing was written',
   },
   APPROVAL_RULING_RUN_OPEN: {
     anchor: 'approval-ruling-run-open',
@@ -94,6 +94,11 @@ export const CAPY_RESULT_CODES = {
     anchor: 'captain-brief-incomplete',
     summary: 'the plan lacks one or more of the sections the Captain brief needs (ELI5 on a run whose gate carries it, Before → after, Why it matters, What caused this work, Big decisions), so the brief is not ready for approval',
     fix: 'add the named sections to the plan, revise the run if the plan is under review, and render again; --allow-incomplete prints a preview that still says it is not ready',
+  },
+  CAPTAIN_BRIEF_WILL_REOPEN: {
+    anchor: 'captain-brief-will-reopen',
+    summary: 'answering this gate reopens review phases that still have a round left, so relaying it now can mean a second owner ask once that round finds new issues',
+    fix: 'fold the fixes that need no owner into draft 2, run gstack-autoplan revise --out <dir> --plan <draft 2> while the gate is pending, finish that round and relay its gate; pass --allow-reopen only for a real product fork that would make the round throwaway work',
   },
   PR_SHOTS_INPUT_NOT_FOUND: {
     anchor: 'pr-shots-input-not-found',
@@ -207,8 +212,8 @@ export const CAPY_RESULT_CODES = {
   },
   FIRST_USE_PLAN_UNREADY: {
     anchor: 'first-use-plan-unready',
-    summary: 'the plan has no usable ### Day one table to freeze (missing, malformed, fewer than five complete rows, or a row still marked assumed)',
-    fix: 'add or fix the ### Day one table (action, frequency, source, feature, route, first build, check) and confirm every assumed row with the owner, then run start again',
+    summary: 'the plan has no usable ### Day one table or ### Owner\'s words to freeze (missing, malformed, fewer than five complete rows, a row still marked assumed or citing no quote, or a quote with no time or line)',
+    fix: 'quote the owner\'s messages that state the job under ### Owner\'s words (who, when, "words" → does it | choice | ruled out <date>: "<ruling>"), cite them from the five ### Day one rows as owner words <n>, then run start again',
   },
   FIRST_USE_PLAY_SPEC_INCOMPLETE: {
     anchor: 'first-use-play-spec-incomplete',
@@ -232,7 +237,7 @@ export const CAPY_RESULT_CODES = {
   },
   FIRST_USE_REFUSED: {
     anchor: 'first-use-refused',
-    summary: 'the build has not cleared its first-use check, so no "try this build" message or "v1 is ready" report may go out',
-    fix: 'act on each reason the line lists: replay the failed or unplayed actions, rerun links within 15 minutes of sending, add the predicted score, or start a new run for a new build or changed day-one rows',
+    summary: 'the build has not cleared its first-use check, so no try-it message or "v1 is ready" report may go out',
+    fix: 'act on each reason the line lists: fix and replay each unplayed, broken, wrong, thin day-one or needs-lookup step, rerun links within 15 minutes of sending, add the predicted score, or start a new run for a new build or changed rows or quotes',
   },
 } satisfies Record<string, ResultCode>;
