@@ -711,7 +711,11 @@ describe('capy skill: factory.md, the auto-loaded "how we work" page', () => {
     // documented first, as gstack's default; the template is docs/shelved-attempt.md).
     // 5,875 for point 18's first versions (Garry's "do it" of 2026-11-23 on GST-3608: a first version's plan quotes the owner's
     // words with a line each, and gstack-first-use runs his exact try-it steps on the real target first; docs/first-use-check.md).
-    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(5875);
+    // 6,125 for point 19's spend ceiling (the owner's "do it" of 2026-12-01 on the spend-discipline plan: count list price, a crew at
+    // its weekly share finishes open PRs and starts no new threads, and Captains audit top spenders and stalls daily).
+    // 6,450 for point 20's deterministic auto-escalation guidance (gstack-models classify
+    // with provider-aware fallback, $25-$100/leg cap, max 2 hops, eval-subject immunity, default off / auto_escalate on opt-in).
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(6450);
     expect(text).toMatch(/^# How we work/);
     expect(citationProblems(text)).toEqual([]);
   });
@@ -722,7 +726,7 @@ describe('capy skill: factory.md, the auto-loaded "how we work" page', () => {
     const ethos = fs.readFileSync(path.join(REPO, 'ETHOS.md'), 'utf8');
     const p9 = ethos.slice(ethos.indexOf('## 9. Earn Its Place'), ethos.indexOf('## How They Work Together'));
     expect(p9.length).toBeGreaterThan(200);
-    for (const words of ['only include it if it is beneficial and good', 'claude_code', 'Opus 5.5', 'GPT-6.1 Sol', 'masked', 'Why null?', 'Safety and security guards', 'biggest', 'docs/inventory.md']) expect(p9).toContain(words);
+    for (const words of ['only include it if it is beneficial and good', 'claude_code', 'Opus 5.5', 'Gemini 4 Neon', 'masked', 'Why null?', 'Safety and security guards', 'biggest', 'docs/inventory.md']) expect(p9).toContain(words);
   });
 
   test('negative controls: a missing file, a missing heading and an unknown skill are each caught', () => {

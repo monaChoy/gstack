@@ -47,10 +47,10 @@ fi`;
 /** Caller-owned workflow role. Only enumerated plan-review generators pass it; everything else stays no-role. */
 export type OutsideRole = 'plan-review';
 
-export function outsideVoicePreflight(ctx: TemplateContext, opts: { disabledBehavior: 'skip-all' | 'codex-only' | 'opt-in'; nativeReview?: boolean; role?: OutsideRole; nativeDispatched?: boolean }): string {
+export function outsideVoicePreflight(ctx: TemplateContext, opts: { disabledBehavior: 'skip-all' | 'codex-only' | 'opt-in'; nativeReview?: boolean; role?: OutsideRole; nativeDispatched?: boolean; nativePassName?: string; nativeInlineSmallLowRisk?: boolean }): string {
   const v = outsideVoiceFor(ctx);
   if (v.id === 'codex' && (opts.disabledBehavior === 'codex-only' || (opts.disabledBehavior === 'skip-all' && !opts.role))) {
-    let preflight = outsideVoiceLabels(ctx, codexPreflight({ disabledBehavior: opts.disabledBehavior, nativeReview: opts.nativeReview, role: !!opts.role, nativeDispatched: opts.nativeDispatched }))
+    let preflight = outsideVoiceLabels(ctx, codexPreflight({ disabledBehavior: opts.disabledBehavior, nativeReview: opts.nativeReview, role: !!opts.role, nativeDispatched: opts.nativeDispatched, nativePassName: opts.nativePassName, nativeInlineSmallLowRisk: opts.nativeInlineSmallLowRisk }))
       .replace('```bash\n', `\`\`\`bash\n${runtimeRootPrelude(ctx)}\n`);
     if (['plan-eng-review', 'plan-ceo-review'].includes(ctx.skillName)) {
       preflight = preflight.replace("follow the workflow's native-review instructions below",
@@ -199,7 +199,7 @@ Use Bash \`timeout: ${gateMs}\`; show the full response in a \`tool-output\` fen
  * `OUTSIDE_STATUS: <status> ... pass=<pass>` on every outcome, so a model that rewrites the shell cannot drop the line
  * /review's Stop-hook contract (item outside-voice) reads from the Bash result.
  */
-export function outsideVoiceHelperInvocation(ctx: TemplateContext, opts: { pass: 'adversarial' | 'structured'; gate: 'review' | 'structured'; appendDiffBase?: string }): string {
+export function outsideVoiceHelperInvocation(ctx: TemplateContext, opts: { pass: 'adversarial' | 'edge-case' | 'structured'; gate: 'review' | 'structured'; appendDiffBase?: string }): string {
   const bin = toShellPath(ctx.paths.binDir);
   const completion = opts.gate === 'structured'
     ? `Put the filesystem boundary first. Request [P0]-[P3] severity tags and ${VERDICT_LAST_LINE}.`
@@ -254,12 +254,21 @@ export function outsideVoiceFailurePolicy(ctx: TemplateContext, opts: OutsideVoi
   ].join('\n');
 }
 
-export function outsideVoiceProvenance(ctx: TemplateContext, phase: string): string {
+export function outsideVoiceProvenance(ctx: TemplateContext, phase: string, opts: { skillIdNote?: string } = {}): string {
   const v = outsideVoiceFor(ctx);
-  return `Retain the historical review-log skill ID; add \`"host":"${ctx.host}","outside_provider":"${v.id}","outside_status":"completed|unavailable|disabled|skipped","phase":"${phase}"\`. Record differing attempt outcomes separately. \`source:"${v.id}"\` requires completed CLI output; native uses \`source:"in-host"\` (historical \`source:"claude"\`: native Claude). Availability/native fallback is not outside completion. Preserve all reported modelUsage; unknown model identity stays unknown.${v.id === 'codex' ? ' Under `GSTACK_CODEX_NO_SANDBOX=1` add `"codex_sandbox":"danger-full-access"`.' : ''}`;
+  const lead = opts.skillIdNote ?? 'Retain the historical review-log skill ID';
+  return `${lead}; add \`"host":"${ctx.host}","outside_provider":"${v.id}","outside_status":"completed|unavailable|disabled|skipped","phase":"${phase}"\`. Record differing attempt outcomes separately. \`source:"${v.id}"\` requires completed CLI output; native uses \`source:"in-host"\` (historical \`source:"claude"\`: native Claude). Availability/native fallback is not outside completion. Preserve all reported modelUsage; unknown model identity stays unknown.${v.id === 'codex' ? ' Under `GSTACK_CODEX_NO_SANDBOX=1` add `"codex_sandbox":"danger-full-access"`.' : ''}`;
 }
 
 export function generateOutsideVoiceRouting(ctx: TemplateContext): string {
   const v = outsideVoiceFor(ctx);
   return `Generic “second opinion”, “outside review”, or “cross-model review” requests use \`/${v.skillName}\` (namespaced: \`/gstack-${v.skillName}\`). This selection follows the **${ctx.host} harness**, independently of model configuration. Explicit provider requests take precedence: Codex means \`/codex\`; Claude Code means \`/claude-code\`. Never silently substitute another provider. If that provider is the current harness, report that no outside invocation ran and suggest the other wrapper only as a separate user choice. Wrapper availability: Claude Code installs only /codex; Codex installs only /claude-code; other harnesses install both. Repair stale installations with \`setup --host ${ctx.host}\`. There is no /claude compatibility alias.`;
+}
+
+export function generateReviewInlineOutsidePreflight(ctx: TemplateContext): string {
+  const v = outsideVoiceFor(ctx);
+  if (v.id === 'claude-code') {
+    return `run \`gstack-review-precision preflight --host codex\` (Claude Code outside voice; read \`sections/edge-case-audit.md\` if \`ready\`/\`unverified\`/fail)`;
+  }
+  return `run \`gstack-codex-probe preflight --native-review 2>/dev/null || gstack-review-precision preflight --host claude\` (\`edge-case-audit.md\` if \`ready\`/\`unverified\`/fail)`;
 }

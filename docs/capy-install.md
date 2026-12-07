@@ -514,7 +514,9 @@ records. `UBI_OWNER` and lane ownership records take the same full id.
 
 ## Browser
 
-The default install prints `SKIP browser (lazy; gstack-browser-ensure
+`bin/gstack-capy-install` passes `--pack full` to `./setup` on Capy cloud machines so opt-in skills such as `/browse` (`browser`), `/design-review` (`design`), and the Capy-only `/captain` (`ops`) are available automatically; on a standalone non-Capy install, bare `./setup` installs Core-10 only, so add opt-in skills with `./setup --add-include browse,design-review` (or set your active pack list with `./setup --pack browser,design`; `/captain` is only registered on Capy machines).
+
+The default Capy install prints `SKIP browser (lazy; gstack-browser-ensure
 installs on first use)` and downloads nothing. The first browser skill run
 (`/browse`, `/qa`, `/design-review`, ...) calls `bin/gstack-browser-ensure`
 from its preflight, which installs Chromium (~115 MiB, about 86 s on a Capy
@@ -645,7 +647,8 @@ with `gstack-owner-brief render --captain`, answers are recorded with
 Captain created one, so the crew can read every lane's record), and /gstack-ship's PR body opens
 with before/after images (`gstack-pr-shots`), Why, Blast radius and Approvals. Every autoplan gate
 prints its cost (`GATE_SPEND:`, `GATE_REC_COST:`; `autoplan/DRIVER.md` says how to relay
-them). The guide is
+them) and `GATE_WILL_REOPEN_REVIEW:`; on `yes` the brief refuses (`CAPTAIN_BRIEF_WILL_REOPEN`)
+until a `revise` runs the next round, or `--allow-reopen` relays a real product fork. The guide is
 [`capy/skill/gstack/captain.md`](../capy/skill/gstack/captain.md);
 `GSTACK_CAPY_ASKS=0` drops the block for one session. The controller's side (the
 READY contract, merge trains, the digest, the daily flaky pass, with templates for the

@@ -297,7 +297,7 @@ export function classifyDiff(i: ClassInput): ClassResult {
   if (CLASS_RANK[cls] >= CLASS_RANK.code) {
     if (s.SCOPE_AUTH === 'true') raise('gate', 'auth paths');
     if (s.SCOPE_MIGRATIONS === 'true') raise('gate', 'migrations');
-    for (const p of i.paths) if (GATE_PATH.some(r => r.test(p)) || secretPath(p, [...(i.added?.[p] ?? []), ...(i.removed?.[p] ?? [])])) { raise('gate', `gate path: ${p}`); break; }
+    for (const p of i.paths) if (GATE_PATH.some(r => r.test(p)) || secretPath(p, i.executables?.includes(p) ? [] : [...(i.added?.[p] ?? []), ...(i.removed?.[p] ?? [])])) { raise('gate', `gate path: ${p}`); break; }
     if (i.registry?.error) errors.push(i.registry.error);
   }
   const riskHits = CLASS_RANK[cls] >= CLASS_RANK.code || prereg.length ? matchRisk({ codePaths: i.paths.filter(p => pathClass(i, p) === 'code' || prereg.includes(p)), executables: i.executables, added: i.added, removed: i.removed, scopeAuth: s.SCOPE_AUTH === 'true', ...(i.riskPaths?.length ? { isRiskPath: (p: string) => matchesAny(i.riskPaths!, p) && !DATA_PATH.test(p) } : {}) }) : new Map<RiskClass, string>();
@@ -418,8 +418,10 @@ export interface History {
  * rangeReaders (GST-3562 part 3): this full pass stands where main planned a scoped pass after a small blocking fix, so it
  * also dispatches the readers that pass ran: the Red Team, and the native adversarial when the fix range has runtime lines,
  * even after Step 11 ran it.
+ * thenDone (HARN-92): these voices stand where the loop was done on gate class before Step 11 ran, so once they ran the loop is
+ * done; gstack-review-plan still refuses it as done when the PR has unreviewed runtime commits (review_required_no_readers).
  */
-export interface NextStep { step: Step; reason: string; keepReader?: true; readOnly?: true; rangeReaders?: true }
+export interface NextStep { step: Step; reason: string; keepReader?: true; readOnly?: true; rangeReaders?: true; thenDone?: true }
 
 /**
  * The transition table (docs/review-policy.md#transitions). Pass 1 is full. A fixed
@@ -428,14 +430,16 @@ export interface NextStep { step: Step; reason: string; keepReader?: true; readO
  * rangeReaders); any other fix earns a full second pass on the range too, except a light pass whose fix range
  * changes no runtime lines (GST-3562 A: no fix-check is planned, and the step's keepReader keeps the full-effort reader
  * the fix-check was); two rounds is the cap (R51), and capStep says what a fix after the cap gets.
- * The cap limits fix rounds, not Step 11's voices: on gate class any stop waits for them (GST-967). Round grants and
+ * The cap limits fix rounds, not Step 11's voices: on gate class any stop waits for them (GST-967), and so does done, so the
+ * plan, Step 11's voices pass and the receipt agree that the head still owes them (HARN-92). Round grants and
  * fix-check grants are gone (GST-3562 part 4): at the cap a blocker goes to the lane's Captain.
  */
 export function nextStep(h: History, depth?: Depth): NextStep {
   const n = prCapped(h, h.lean ? leanStep(h, depth) : loopStep(h, depth));
-  if (n.step !== 'stop') return n;
-  if (h.gate && !h.adversarialRan) return { step: 'voices', reason: `gate class: Step 11's ${h.lean ? 'one reader' : 'voices (adversarial, outside, targeted)'} run${h.lean ? 's' : ''} before the owner's exit, then ask again with --adversarial-ran (${n.reason})` };
-  return n;
+  if (!h.gate || h.adversarialRan || (n.step !== 'stop' && n.step !== 'done')) return n;
+  const voices = `gate class: Step 11's ${h.lean ? 'one reader' : 'voices (adversarial, outside, targeted)'} run${h.lean ? 's' : ''}`;
+  if (n.step === 'done') return { step: 'voices', reason: `${voices} before the loop is done, then ask again with --adversarial-ran (${n.reason})`, thenDone: true };
+  return { step: 'voices', reason: `${voices} before the owner's exit, then ask again with --adversarial-ran (${n.reason})` };
 }
 
 /**

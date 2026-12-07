@@ -19,6 +19,7 @@ import { SPECIALISTS } from './review-depth';
 import { quarantinedIds, rank, readLedger, roleOf, type LedgerBlocker } from './review-ledger';
 import { isSecurityFinding, opaqueFindingId, REDACTED_REASON } from './security-findings';
 import { parseSpecialistOutput } from './state-matrix';
+import { TEST_PATH_ERE } from './frontend-scope';
 
 export type Locus = 'diff' | 'fix-range' | 'outside';
 export type Kind = 'defect' | 'test-gap' | 'advisory';
@@ -42,7 +43,7 @@ export interface ScopedFinding extends ScopeFinding { locus: Locus; kind: Kind; 
 
 /** Who can raise a finding: the core checklist, QA probes, a specialist by name and the review-depth roles; anything else is `unknown`. */
 const RAISERS: readonly string[] = ['core', 'qa', 'red-team', 'adversarial-native', 'outside-voice', 'fix-check', 'targeted', ...SPECIALISTS];
-const RAISER_ALIASES: Record<string, string> = { adversarial: 'adversarial-native' };
+const RAISER_ALIASES: Record<string, string> = { adversarial: 'adversarial-native', 'edge-case-audit': 'adversarial-native', 'cross-cutting': 'red-team' };
 /** Reviewers that read after pass 1 finished (Step 11's voices and the targeted reader, a fix-check): only a blocking finding of theirs is ever `fix`. */
 const AFTER_PASS_RAISERS: readonly string[] = ['adversarial-native', 'outside-voice', 'fix-check', 'targeted'];
 
@@ -99,13 +100,32 @@ export function parseHunks(diff: string, untracked: readonly string[] = []): Hun
   return map;
 }
 
+/**
+ * The lines both hunk maps touched, for the paths in `only` (every path when omitted); other paths keep their range. A fix
+ * range read across a merge of the base (`git diff <range-base>`) also holds what that merge brought; in the files the merge
+ * changed, only the lines the branch diff touched too are the PR's own change since the range base (GST-4280).
+ */
+export function intersectHunks(range: HunkMap, diff: HunkMap, only?: ReadonlySet<string>): HunkMap {
+  const out: HunkMap = {};
+  for (const [p, r] of Object.entries(range)) {
+    if (only && !only.has(p)) { out[p] = r; continue; }
+    const d = Object.hasOwn(diff, p) ? diff[p] : undefined;
+    if (d === undefined) continue;
+    if (r === 'whole' || d === 'whole') { out[p] = r === 'whole' ? d : r; continue; }
+    const both = r.flatMap(([a, b]) => d.filter(([c, e]) => c <= b && a <= e).map(([c, e]): [number, number] => [Math.max(a, c), Math.min(b, e)]));
+    if (both.length) out[p] = both;
+  }
+  return out;
+}
+
 export function normalizePath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
 function inHunks(hunks: HunkMap, path: string, line: number | undefined, context: number): boolean {
-  const ranges = hunks[normalizePath(path)];
-  if (ranges === undefined) return false;
+  const key = normalizePath(path);
+  if (!Object.hasOwn(hunks, key)) return false;
+  const ranges = hunks[key]!;
   if (ranges === 'whole' || line === undefined || !Number.isFinite(line)) return true;
   return ranges.some(([a, b]) => line >= a - context && line <= b + context);
 }
@@ -173,9 +193,23 @@ export function mapStateMatrixOutput(text: string): { text: string; mapped: numb
   return { text: lines.join('\n'), mapped };
 }
 
-/** A finding's kind: optional advice, a test finding (a gap, a weak or flaky test, an untested state-matrix cell still below CRITICAL), or a product defect. */
-export function kindOf(finding: ScopeFinding): Kind {
+const TEST_PATH = new RegExp(TEST_PATH_ERE);
+
+/**
+ * A CRITICAL test finding placed on a test file the diff does not touch at all: the PR changed nothing in that file, so the
+ * reviewer says it fails with the diff, which is the floor's first clause, not a gap (HARN-92). A gap names the code it leaves
+ * untested, and a weak, flaky or isolation finding names a test in a file the diff adds or changes, so neither sits on a test
+ * file the diff leaves alone.
+ */
+function breaksTest(finding: ScopeFinding, diffHunks: HunkMap): boolean {
+  const where = typeof finding.path === 'string' ? finding.path : fingerprintPath(finding.fingerprint);
+  return TEST_GAP_CATEGORIES.includes(String(finding.category ?? '').toLowerCase()) && String(finding.severity ?? '').toUpperCase() === 'CRITICAL' && !!where && TEST_PATH.test(where) && !Object.hasOwn(diffHunks, where);
+}
+
+/** A finding's kind: optional advice, a test finding (a gap, a weak or flaky test, an untested state-matrix cell still below CRITICAL), or a product defect, a test in a file the diff leaves alone that the diff breaks included (given the diff's hunks; its own path decides, whatever its cause names). */
+export function kindOf(finding: ScopeFinding, diffHunks?: HunkMap): Kind {
   if (finding.advisory === true) return 'advisory';
+  if (diffHunks && breaksTest(finding, diffHunks)) return 'defect';
   if (TEST_GAP_CATEGORIES.includes(String(finding.category ?? '').toLowerCase())) return 'test-gap';
   if (finding.state_matrix === UNTESTED_CELL && String(finding.severity ?? '').toUpperCase() !== 'CRITICAL') return 'test-gap';
   return 'defect';
@@ -203,20 +237,21 @@ export interface ScopeInput { policy: ReviewScopePolicy; pass: number; diffHunks
  * the previous pass or in the diff; defer blocking findings outside; note
  * everything else. Step 11's voices and a fix-check read after pass 1 has
  * finished, so even at `--pass 1` their below-floor findings are notes and
- * never send the loop back for another pass (CREW rules 23 and 30a).
+ * never send the loop back for another pass (CREW rules 23 and 30a). An unchanged test the diff breaks is fixed, never
+ * deferred: it passed on the base, so it is this PR's defect (HARN-92).
  */
 export function scopeFindings(findings: readonly ScopeFinding[], input: ScopeInput): ScopedFinding[] {
   return findings.map(finding => {
-    const kind = kindOf(finding);
+    const locus = locusOf(finding, input.diffHunks, input.pass > 1 ? input.rangeHunks : null, input.context);
+    const kind = kindOf(finding, input.diffHunks);
     const blocking = isBlocking(finding, kind);
     const raised = raisedBy(finding);
-    const locus = locusOf(finding, input.diffHunks, input.pass > 1 ? input.rangeHunks : null, input.context);
     // A blocking finding nobody could place cannot be filed against a path; the diff's author resolves it now.
     const placed = typeof finding.path === 'string' || fingerprintPath(finding.fingerprint) !== undefined;
     let scope: ScopeAction;
     if (input.policy === 'all') scope = 'fix';
     else if (kind === 'test-gap' && finding.state_matrix === UNTESTED_CELL) scope = 'note';
-    else if (locus === 'outside') scope = !blocking ? 'note' : input.policy === 'diff-plus-blocking' || !placed ? 'fix' : 'defer';
+    else if (locus === 'outside') scope = !blocking ? 'note' : input.policy === 'diff-plus-blocking' || !placed || breaksTest(finding, input.diffHunks) ? 'fix' : 'defer';
     else if (input.pass <= 1 && !AFTER_PASS_RAISERS.includes(raised)) scope = 'fix';
     else scope = blocking ? 'fix' : 'note';
     return { ...finding, locus, kind, blocking, scope, raised_by: raised };
@@ -337,7 +372,9 @@ export const LATE_DEFER_SKILL = 'review-late-defer';
 export const FIX_CHECK_SKILL = 'review-fix-check';
 /** Step 11's row (one per voice attempt): its findings count like a pass's (GST-3075), but it is never a pass or a round. */
 export const VOICES_SKILL = 'adversarial-review';
-const DISPATCH_SKILLS = ['review', LATE_DEFER_SKILL, FIX_CHECK_SKILL, VOICES_SKILL];
+export const EDGE_CASE_AUDIT_SKILL = 'edge-case-audit';
+export const VOICES_SKILLS: readonly string[] = [VOICES_SKILL, EDGE_CASE_AUDIT_SKILL];
+const DISPATCH_SKILLS = ['review', LATE_DEFER_SKILL, FIX_CHECK_SKILL, ...VOICES_SKILLS];
 
 /** Dispatch records of one row: its `dispatches` array, else the specialists and Red Team its stats say ran (older rows). */
 function rowDispatches(row: Record<string, any>): Array<{ role: string; bytes: number | null }> {
@@ -349,7 +386,7 @@ function rowDispatches(row: Record<string, any>): Array<{ role: string; bytes: n
   }
   if (row.skill !== 'review' || !row.specialists || typeof row.specialists !== 'object') return [];
   return Object.entries(row.specialists as Record<string, any>).filter(([, s]) => s && s.dispatched === true)
-    .map(([name]) => ({ role: name === 'red-team' ? 'red-team' : 'specialist', bytes: null }));
+    .map(([name]) => ({ role: name === 'red-team' || name === 'cross-cutting' ? 'red-team' : 'specialist', bytes: null }));
 }
 
 /** Row actions that record what happened to a finding. */
@@ -360,6 +397,7 @@ const rowBlocks = (f: Record<string, any>) => f.blocking === true || (f.blocking
 function raiserOf(raiser: unknown): string | null {
   const role = typeof raiser === 'string' ? raiser.split(/[/#]/)[0]!.trim() : '';
   if (!role || role === 'unknown' || role === 'lead' || role === 'core') return null;
+  if (role === 'cross-cutting') return 'red-team';
   return ['qa', 'red-team', 'adversarial-native', 'outside-voice', 'fix-check', 'targeted'].includes(role) ? role : 'specialist';
 }
 /** A row finding's path:line, from its path and line or its fingerprint (`path:line:category`). */
@@ -417,7 +455,7 @@ export function parseFixTrailers(commit: string, values: readonly string[]): Fix
  */
 export function summarizeReviewLoop(rows: readonly Record<string, any>[], since: string, allLedgers: readonly (readonly LedgerBlocker[])[] = [], allPasses: readonly LedgerPass[] = [], trailers: readonly FixTrailer[] = []): ReviewLoopSummary {
   const sinceMs = Date.parse(since);
-  const loopSkill = (r: Record<string, any>) => r.skill === 'review' || r.skill === LATE_DEFER_SKILL || r.skill === FIX_CHECK_SKILL || r.skill === VOICES_SKILL;
+  const loopSkill = (r: Record<string, any>) => r.skill === 'review' || r.skill === LATE_DEFER_SKILL || r.skill === FIX_CHECK_SKILL || VOICES_SKILLS.includes(r.skill);
   const inRun = (r: Record<string, any>) => r && r.via === 'ship' && Number.isFinite(rowTime(r)) && (!Number.isFinite(sinceMs) || rowTime(r) >= sinceMs);
   const unbound: string[] = rows.filter(r => r && r.via === 'ship' && loopSkill(r) && !Number.isFinite(rowTime(r)))
     .map(r => `row ${String(r.skill)} pass=${String(r.pass ?? '?')}: no start token and no readable timestamp, so it cannot be placed in this run`);
