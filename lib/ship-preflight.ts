@@ -20,7 +20,8 @@ import { audit } from './ship-audit';
 import { changeRunRecord, openRun, readRunRecord, thisRunOwner } from './ship-run-record';
 import { bindPreflightLedger, endClosedRun } from './ship-run-live';
 import { resolveStateRoot } from './state-root';
-import { bin, carryNoneLines, firstLine, flagReader, gh, git, hostedOrigin, laneConcurrency, laneLine, lanes, mappedLanes, recordCiTimeout, Report, runLanes, shipPolicy, short, STEP_TIMEOUT_USAGE, pregateTimeLimit, stepBudget, stepTimeoutValid, type StepBudget } from './ship-bin-common';
+import { bin, binAsync, carryNoneLines, firstLine, flagReader, gh, git, hostedOrigin, laneConcurrency, laneLine, lanes, mappedLanes, pregateStepTimeoutArgs, pregateTimeLimit, recordCiTimeout, releasePaths, Report, runLanes, shipPolicy, short, STEP_TIMEOUT_USAGE, stepBudget, stepTimeoutValid, type StepBudget } from './ship-bin-common';
+import { isWtreeCachePath } from './wtree-cache';
 
 export const PREFLIGHT_HELP = `gstack-ship-preflight — /ship Steps 1-3 and Step 5's pregate and lanes in one call (ship/SKILL.md)
 
@@ -48,7 +49,7 @@ export const PREFLIGHT_HELP = `gstack-ship-preflight — /ship Steps 1-3 and Ste
       a base that names no commit stops with SHIP_BASE_UNKNOWN instead of an empty diff
       (CONTEXT, TODOS, COVERAGE_MAP, Coverage, PLAN_*, READER: coverage=needed|none plan=needed|none)
 
-Prints at most 30 lines: BRANCH, STATUS, DIFF, PR/CARRY, APPLE, SCOPE, MERGE, DISTRIBUTION, POLICY,
+Prints at most 30 lines: BRANCH, STATUS, UNTRACKED_CACHE/UNTRACKED (when present), DIFF, PR/CARRY, APPLE, SCOPE, MERGE, DISTRIBUTION, POLICY,
 RUNTIME_LINES, PREGATE (with up to three PREGATE_DETAIL lines when it does not pass), LANES, CI_RECORD_TIMEOUT (when a lane is mapped), one LANE line per lane
 (a lane the base maps in .gstack/pregate.json ship_lanes_from is carried from a verified CI run at this exact clean tree:
 LANE: <label> carried run=<id>/<attempt> tests_ran=<n>, else CI_CARRY: none (<reason>) and STOP: SHIP_LANE_NOT_CARRIED, or with
@@ -96,6 +97,23 @@ function integrate(cwd: string, base: string, run: string | undefined, r: Report
   if (!shipRunClear(cwd, base, run, r)) return false;
   const status = git(cwd, ['status', '--porcelain']).stdout.split('\n').filter(Boolean);
   r.add(`STATUS: modified=${status.filter(l => !l.startsWith('??')).length} untracked=${status.filter(l => l.startsWith('??')).length} (uncommitted changes ship with this run)`);
+  const topRes = git(cwd, ['rev-parse', '--show-toplevel']);
+  if (topRes.status !== 0) {
+    r.stop(`git rev-parse --show-toplevel failed: ${firstLine(topRes.stderr) || `exit ${topRes.status}`}; fix that, then rerun`);
+    return false;
+  }
+  const top = topRes.stdout.replace(/\r?\n$/, '') || cwd;
+  const cacheLs = git(top, ['ls-files', '-z', '--others', '--exclude-standard', '--full-name']);
+  if (cacheLs.status !== 0) {
+    r.stop(`git ls-files failed while scanning untracked files: ${firstLine(cacheLs.stderr) || `exit ${cacheLs.status}`}; fix that, then rerun`);
+    return false;
+  }
+  const untrackedCache = cacheLs.stdout.split('\0').filter(p => p && isWtreeCachePath(p));
+  if (untrackedCache.length) {
+    r.add(`UNTRACKED_CACHE: ${short(untrackedCache, 8)}`);
+    r.stop(`untracked cache artifacts in the working tree (${short(untrackedCache, 8)}): Step 16 refuses uncommitted files outside release metadata; delete them, or add them to .gitignore or .git/info/exclude, then rerun`);
+    return false;
+  }
   const fetch = git(cwd, ['fetch', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], 300_000);
   if (fetch.status !== 0) { r.stop(`git fetch origin ${base} failed: ${firstLine(fetch.stderr)}; restore access first`); return false; }
   const remoteHead = git(cwd, ['ls-remote', '--symref', 'origin', 'HEAD'], 60_000);
@@ -205,6 +223,22 @@ function merge(cwd: string, base: string, r: Report): boolean {
       .next('Step 2: read each candidate (and manifests for new binaries or exports); a new distributable without a pipeline needs Step 2\'s question');
   }
   r.add(`POLICY: ${['bump', 'queue_mode', 'review_scope', 'history'].map(k => `${k}=${policy?.[k] ?? '?'}`).join(' ')} (binds Steps 12-16 and history)`);
+  const topRes = git(cwd, ['rev-parse', '--show-toplevel']);
+  if (topRes.status !== 0) {
+    r.stop(`git rev-parse --show-toplevel failed: ${firstLine(topRes.stderr) || `exit ${topRes.status}`}; fix that, then rerun`);
+    return false;
+  }
+  const top = topRes.stdout.replace(/\r?\n$/, '') || cwd;
+  const release = releasePaths(policy, top, 'HEAD', base);
+  const untrackedLs = git(top, ['ls-files', '-z', '--others', '--exclude-standard', '--full-name']);
+  if (untrackedLs.status !== 0) {
+    r.stop(`git ls-files failed while listing untracked files: ${firstLine(untrackedLs.stderr) || `exit ${untrackedLs.status}`}; fix that, then rerun`);
+    return false;
+  }
+  const nonReleaseUntracked = untrackedLs.stdout.split('\0').filter(p => p && !isWtreeCachePath(p) && !release.includes(p));
+  if (nonReleaseUntracked.length) {
+    r.add(`UNTRACKED: ${short(nonReleaseUntracked, 8)} (non-ignored untracked file(s) outside release metadata: Step 9 binds them into the reviewed tree and Step 16 refuses uncommitted files; commit intended files in Step 15, or remove / add unintended ones to .gitignore or .git/info/exclude before Step 9)`);
+  }
   const planDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-preflight-plan-'));
   let runtime = 'unknown';
   try {
@@ -249,14 +283,54 @@ function npmCi(root: string, lock: string): string {
   return `npm ci (${lock} resolves a package from git, which npm 12 and later install only when npm's allow-git setting permits it: add --allow-git=all if you trust that source)`;
 }
 
-async function tests(cwd: string, base: string, list: { label: string; command: string }[], policyFrom: string, timeout: string | undefined, step: StepBudget, run: { concurrency: number; line: string; hold: boolean; testsOnly: boolean }, r: Report): Promise<void> {
+/**
+ * Format a `gstack-pregate:` stderr line for `PREGATE_DETAIL:` without cutting mid-word
+ * or truncating the actionable `fix:` hint.
+ */
+export function formatPregateDetail(line: string, maxLen = 300): string {
+  if (line.length <= maxLen) return line;
+  const cutWordEnd = (s: string, limit: number): string => {
+    if (s.length <= limit) return s;
+    const minKeep = Math.floor(limit * 0.5);
+    const slice = s.slice(0, limit + 1);
+    const space = slice.lastIndexOf(' ');
+    if (space >= minKeep) return s.slice(0, space).replace(/[\s,;-]+$/, '');
+    const sep = Math.max(slice.lastIndexOf('/'), slice.lastIndexOf(';'), slice.lastIndexOf(','));
+    if (sep >= minKeep) return s.slice(0, sep + 1);
+    return s.slice(0, limit);
+  };
+  const cutWordStart = (s: string, limit: number): string => {
+    if (s.length <= limit) return s;
+    const tail = s.slice(-limit);
+    const space = tail.indexOf(' ');
+    if (space > 0 && space <= Math.floor(limit * 0.5)) return tail.slice(space + 1);
+    return tail;
+  };
+  let fixIdx = line.lastIndexOf('; fix: ');
+  if (fixIdx < 0) {
+    for (const m of line.matchAll(/(?:^|\s)fix:\s/g)) fixIdx = m.index!;
+  }
+  if (fixIdx > 0) {
+    const detail = line.slice(0, fixIdx);
+    const fixTail = line.slice(fixIdx);
+    const budget = Math.max(220, maxLen - fixTail.length - 2);
+    if (detail.length <= budget) return line;
+    return `${cutWordEnd(detail, budget)} …${fixTail}`;
+  }
+  const headBudget = Math.max(40, Math.floor((maxLen - 3) * 0.72));
+  const tailBudget = Math.max(20, maxLen - 3 - headBudget);
+  return `${cutWordEnd(line, headBudget)} … ${cutWordStart(line, tailBudget)}`;
+}
+
+async function tests(cwd: string, base: string, list: { label: string; command: string }[], policyFrom: string, timeout: string | undefined, stepTimeout: string | undefined, step: StepBudget, run: { concurrency: number; line: string; hold: boolean; testsOnly: boolean }, r: Report): Promise<void> {
   const root = git(cwd, ['rev-parse', '--show-toplevel']).stdout.trim() || cwd;
   const install = depsInstall(root);
   if (install) {
     r.stop(`DEPS_MISSING: ${root}/package.json declares packages but there is no node_modules (a fresh worktree), so Step 5's pregate and lanes cannot run: cd '${root.replace(/'/g, `'\\''`)}' && ${install}, then ${run.testsOnly ? 'rerun this command' : `rerun with --tests-only --base ${base} and the same --lane flags`}`);
     return;
   }
-  const pg = bin(cwd, 'gstack-pregate', ['--allow-repo-commands', '--base', base, '--policy-from', policyFrom, ...(timeout ? ['--timeout', timeout] : [])], step.seconds * 1000);
+  const pgArgs = ['--allow-repo-commands', '--base', base, '--policy-from', policyFrom, ...pregateStepTimeoutArgs(cwd, base, step, stepTimeout, timeout)];
+  const pg = await binAsync(cwd, 'gstack-pregate', pgArgs, step.seconds * 1000, { parentGuard: true, maxBytes: 64 * 1024 * 1024 });
   if (pg.timedOut) {
     r.add(pregateTimeLimit("Step 5's whole pregate", step, pg, base, 'rerun --tests-only').line);
     r.stop(`the tests are longer than this step's ${step.seconds} s budget on this machine: push, let CI's full run at this tree carry them (gstack-ci-carry wait --base ${base}, then rerun --tests-only; gbrain docs/ci-event-parity.md#ship-lanes), or rerun --tests-only with --step-timeout <s> above ${step.seconds}`);
@@ -266,7 +340,7 @@ async function tests(cwd: string, base: string, list: { label: string; command: 
   const verdict = refusal ? `refused (${refusal})` : /^PREGATE: (.+?) tree=/m.exec(pg.stdout + pg.stderr)?.[1] ?? `unreadable (exit ${pg.status})`;
   r.add(`PREGATE: ${verdict}`);
   if (/^(fail|incomplete|unreadable|refused)/.test(verdict)) {
-    for (const line of pg.stderr.split('\n').filter(l => l.startsWith('gstack-pregate: ')).slice(0, 3)) r.add(`PREGATE_DETAIL: ${line.length > 300 ? `${line.slice(0, 220)} … ${line.slice(-80)}` : line}`);
+    for (const line of pg.stderr.split('\n').filter(l => l.startsWith('gstack-pregate: ')).slice(0, 3)) r.add(`PREGATE_DETAIL: ${formatPregateDetail(line)}`);
     r.stop(`pregate ${verdict}: fix what PREGATE_DETAIL names (gstack-pregate --allow-repo-commands${policyFrom === 'head' ? ' --policy-from head' : ''}), then rerun --tests-only`);
     return;
   }
@@ -274,7 +348,7 @@ async function tests(cwd: string, base: string, list: { label: string; command: 
   r.add(run.line);
   const recordCi = mappedLanes(cwd, base, list).size ? recordCiTimeout(shipPolicy(cwd, base), base) : undefined;
   if (recordCi) r.add(recordCi.line);
-  const ran = await runLanes(cwd, list, run.concurrency, { base, hold: run.hold, recordCiTimeoutS: recordCi?.seconds });
+  const ran = await runLanes(cwd, list, run.concurrency, { base, hold: run.hold, recordCiTimeoutS: recordCi?.seconds, timeoutMs: Math.max(3_600_000, step.seconds * 1000) });
   const results = ran.map(laneLine);
   for (const [i, l] of results.entries()) { for (const none of carryNoneLines(ran[i]!)) r.add(none); r.add(l.line); }
   const refused = ran.filter(l => l.held && l.carryNone);
@@ -361,7 +435,7 @@ export async function preflight(argv: readonly string[], cwd: string): Promise<{
   if (typeof concurrency === 'string') return { text: `gstack-ship-preflight: ${concurrency}\n`, exit: 2 };
   const r = new Report();
   if (has('--tests-only') || integrate(cwd, base, run, r)) {
-    if (list.length) await tests(cwd, base, list, policyFrom, timeout, stepBudget(cwd, base, stepTimeout), { concurrency, line: `LANES: ${concurrency === 1 ? 'serial' : 'parallel'} (${mode ? '--lanes' : `${os.availableParallelism()} cores`})`, hold: !has('--run-uncarried-here'), testsOnly: has('--tests-only') }, r);
+    if (list.length) await tests(cwd, base, list, policyFrom, timeout, stepTimeout, stepBudget(cwd, base, stepTimeout), { concurrency, line: `LANES: ${concurrency === 1 ? 'serial' : 'parallel'} (${mode ? '--lanes' : `${os.availableParallelism()} cores`})`, hold: !has('--run-uncarried-here'), testsOnly: has('--tests-only') }, r);
     else if (r.exit === 0) r.next('Step 4: confirm the test framework, then rerun with --tests-only --lane <label>=<command> per suite (Step 5)');
   }
   return { text: r.render(), exit: r.exit };

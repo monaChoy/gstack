@@ -138,7 +138,7 @@ CONFIG_HEADER='# gstack configuration — edit freely, changes take effect on ne
 #
 # ─── Transcript ingest (gbrain memory) ───────────────────────────────
 # transcript_ingest_mode: off  # recent | all | off | new@<UTC> — consent for
-#                           #   /sync-gbrain to ingest Claude Code and Codex
+#                           #   /sync-gbrain to ingest Claude Code, Codex, and Gemini CLI
 #                           #   session transcripts (every project repo policy
 #                           #   allows) into your brain (local or Supabase).
 #                           #   recent — last 90 days
@@ -208,8 +208,13 @@ CONFIG_HEADER='# gstack configuration — edit freely, changes take effect on ne
 #                           #   mission-critical auto-escalation via gstack-models classify.
 #                           #   GSTACK_AUTO_ESCALATE=on overrides it per run.
 # agent_model: the model for gstack agents (lanes, subagents, reviewers): host,
-# a family (opus, fable, sonnet, haiku, astra, sol, luna, terra, neon, carbon) or <provider>/<model>.
+# a family (opus, fable, sonnet, haiku, astra, sol, luna, terra, neon, particle) or <provider>/<model>.
 # Absent = host. A preference, not a policy: gstack-models resolve --role agent.
+# ux_design_model: optional model preference strictly for UX, UI, and design
+# views/components (plus bounded hard/security escalation legs); backend, infra,
+# OAuth, stream proxies, VPNs, CV/data pipelines, push notifications, tests, and
+# plumbing stay on agent_model. Same values as agent_model. Absent = falls back
+# to agent_model (then host): gstack-models resolve --role ux_design.
 # Invalid writes are rejected and preserve the stored value.
 # codex_effort:             # Codex reasoning effort for outside reviews and /codex:
 #                           #   minimal | low | medium | high | xhigh | max | ultra.
@@ -219,6 +224,8 @@ CONFIG_HEADER='# gstack configuration — edit freely, changes take effect on ne
 # review_effort_tiers: on   # on | off. on: audits, trail reviewers and watchers
 #                           #   (nothing that can block a ship) run at light effort on
 #                           #   the same model; every reviewer keeps full.
+# persistent_guard: on      # on | off. Emit a one-line safety notice at skill start
+#                           #   when an interactive Codex session runs in Persistent mode.
 # Docs: docs/model-policy.md
 #
 # harness_start_hook:       # on | off. on: ./setup and gstack-harness add the
@@ -422,8 +429,10 @@ lookup_default() {
     auto_escalate) echo "off" ;; # on | off (default off) — opt-in deterministic auto-escalation via gstack-models classify (docs/model-policy.md#auto-escalation)
     model_frontier_claude|model_frontier_openai|model_smart_claude|model_smart_openai) echo "" ;; # empty = shipped catalog ID (gstack-models list)
     agent_model) echo "" ;; # empty = host (agents keep their own model); gstack-models resolve --role agent
+    ux_design_model) echo "" ;; # empty = falls back to agent_model (then host); gstack-models resolve --role ux_design
     codex_effort) echo "" ;; # empty = each gate's own effort; /codex --effort, then GSTACK_CODEX_EFFORT, win (gstack-codex-probe run-with-timeout --effort)
     review_effort_tiers) echo "on" ;; # on | off — gstack-review-plan effort tiers (docs/model-policy.md#reasoning-effort)
+    persistent_guard) echo "on" ;; # on | off — interactive Codex Persistent-mode safety notice (docs/model-policy.md#persistent-mode-guardrail)
     harness_start_hook) echo "" ;; # on | off — empty = each harness registration keeps its saved choice, else on (docs/hosts.md#start-hook)
     ship_greptile_early) echo "true" ;; # true | false — /gstack-ship's early Greptile PR
     pr_receipt_footer) echo "false" ;; # true | false — opt-in head-bound PR receipt footer (docs/pr-receipt.md)
@@ -956,6 +965,10 @@ $_gstack_legacy_root"
       echo "Error: review_effort_tiers '$VALUE' not recognized. Valid values: on, off. Existing value left unchanged." >&2
       exit 1
     fi
+    if [ "$KEY" = "persistent_guard" ] && [ "$VALUE" != "on" ] && [ "$VALUE" != "off" ]; then
+      echo "Error: persistent_guard '$VALUE' not recognized. Valid values: on, off. Existing value left unchanged." >&2
+      exit 1
+    fi
     if [ "$KEY" = "harness_start_hook" ] && [ "$VALUE" != "on" ] && [ "$VALUE" != "off" ]; then
       echo "Error: harness_start_hook '$VALUE' not recognized. Valid values: on, off. Existing value left unchanged. fix: gstack-config unset harness_start_hook keeps each registration's saved choice (docs/hosts.md#start-hook)" >&2
       exit 1
@@ -963,20 +976,25 @@ $_gstack_legacy_root"
     if [ "$KEY" = "codex_effort" ]; then
       case "$VALUE" in
         minimal|low|medium|high|xhigh|max|ultra) ;;
+        persistent)
+           echo "Error: codex_effort 'persistent' is not supported. codex_effort governs read-only outside reviews where Persistent mode is unsupported; for interactive Codex sessions use session-only '/model --reasoning=persistent' in Codex TUI. Valid values: minimal, low, medium, high, xhigh, max, ultra. Existing value left unchanged. fix: gstack-config unset codex_effort restores each gate's own effort (https://github.com/garrytan/gstack/blob/main/docs/model-policy.md#reasoning-effort)" >&2
+           exit 1 ;;
         *) echo "Error: codex_effort '$VALUE' not recognized. Valid values: minimal, low, medium, high, xhigh, max, ultra. Existing value left unchanged. fix: gstack-config unset codex_effort restores each gate's own effort (https://github.com/garrytan/gstack/blob/main/docs/model-policy.md#reasoning-effort)" >&2
            exit 1 ;;
       esac
     fi
-    if [ "$KEY" = "agent_model" ]; then
+    if [ "$KEY" = "agent_model" ] || [ "$KEY" = "ux_design_model" ]; then
       VALUE="${VALUE#"${VALUE%%[![:space:]]*}"}"
       VALUE="${VALUE%"${VALUE##*[![:space:]]}"}"
+      _am_fallback="returns to host"
+      [ "$KEY" = "ux_design_model" ] && _am_fallback="falls back to agent_model"
       case "$(printf '%s' "$VALUE" | LC_ALL=C tr 'A-Z' 'a-z')" in
-        carbon|*/gemini-4-carbon|*/gemini-4-carbon[._:@+-]*)
-          echo "Error: agent_model '$VALUE' is restricted to read-only audits and cannot run in coding loops. Use host, a family (opus, fable, sonnet, haiku, astra, sol, luna, terra, neon) or <provider>/<model> such as anthropic/claude-opus-5-5. Existing value left unchanged. fix: gstack-config unset agent_model returns to host (https://github.com/garrytan/gstack/blob/main/docs/model-policy.md#your-model-preference)" >&2
+        carbon|*/gemini-4-carbon|*/gemini-4-carbon[._:@+-]*|*/*[.:_-]gemini-4-carbon|*/*[.:_-]gemini-4-carbon[._:@+-]*)
+          echo "Error: $KEY '$VALUE' is restricted to read-only audits and cannot run in coding loops. Use host, a family (opus, fable, sonnet, haiku, astra, sol, luna, terra, neon, particle) or <provider>/<model> such as anthropic/claude-opus-5-5. Existing value left unchanged. fix: gstack-config unset $KEY $_am_fallback (https://github.com/garrytan/gstack/blob/main/docs/model-policy.md#your-model-preference)" >&2
           exit 1 ;;
-        host|opus|fable|sonnet|haiku|astra|sol|luna|terra|neon) ;;
+        host|opus|fable|sonnet|haiku|astra|sol|luna|terra|neon|particle) ;;
         *) printf '%s' "$VALUE" | LC_ALL=C grep -qE '^[a-z][a-z0-9-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:@+-]{0,199}$' || {
-             echo "Error: agent_model '$VALUE' not recognized. Use host, a family (opus, fable, sonnet, haiku, astra, sol, luna, terra, neon) or <provider>/<model> such as anthropic/claude-opus-5-5. Existing value left unchanged. fix: gstack-config unset agent_model returns to host (https://github.com/garrytan/gstack/blob/main/docs/model-policy.md#your-model-preference)" >&2
+             echo "Error: $KEY '$VALUE' not recognized. Use host, a family (opus, fable, sonnet, haiku, astra, sol, luna, terra, neon, particle) or <provider>/<model> such as anthropic/claude-opus-5-5. Existing value left unchanged. fix: gstack-config unset $KEY $_am_fallback (https://github.com/garrytan/gstack/blob/main/docs/model-policy.md#your-model-preference)" >&2
              exit 1; } ;;
       esac
     fi
@@ -1217,6 +1235,16 @@ $_gstack_legacy_root"
     if [ "$KEY" = "operational_learnings" ] && [ -z "${GSTACK_SETUP_RUNNING:-}" ]; then
       printf 'gstack-config: operational_learnings=%s applies immediately to runtime writes and on the next ./setup run for rendered skills. Apply now: cd %q && ./setup --refresh-registered\n' "$VALUE" "$(cd "$(dirname "$0")/.." && pwd)"
     fi
+    if [ "$KEY" = "skill_contracts" ] && [ -z "${GSTACK_SETUP_RUNNING:-}" ]; then
+      case "$(printf '%s' "$VALUE" | LC_ALL=C tr 'A-Z' 'a-z')" in
+        on|yes|y|true|1)
+          _sc_claude="${GSTACK_SETTINGS_FILE:-$HOME/.claude/settings.json}"
+          _sc_codex="${CODEX_HOME:-$HOME/.codex}/hooks.json"
+          if ! { [ -f "$_sc_claude" ] && grep -q 'skill-contract-stop-hook' "$_sc_claude" 2>/dev/null; } &&              ! { [ -f "$_sc_codex" ] && grep -q 'skill-contract-stop-hook' "$_sc_codex" 2>/dev/null; }; then
+            echo "note: run ./setup --skill-contracts to register the Stop hook (or ./setup --host codex --skill-contracts on Codex)" >&2
+          fi ;;
+      esac
+    fi
     ;;
   unset)
     KEY="${2:?Usage: gstack-config unset <key>}"
@@ -1249,7 +1277,7 @@ $_gstack_legacy_root"
                ship_measure_judge_outputs ship_measure_ask_per_trial_usd ship_measure_budget_usd \
                ship_measure_max_rounds ship_measure_sweep_cases ship_measure_sweep_budget_usd ship_rerun_backend test_backend \
                plan_review_tier implementation_tier auto_escalate model_frontier_claude model_frontier_openai \
-               model_smart_claude model_smart_openai codex_effort review_effort_tiers agent_model harness_start_hook \
+               model_smart_claude model_smart_openai codex_effort review_effort_tiers persistent_guard agent_model ux_design_model harness_start_hook \
                skill_routing skill_contracts destructive_guard ceo_review_gate autoplan_gate plan_record pr_receipt_footer; do
       gstack_config_select "$KEY"
       VALUE="$_gstack_cfg_value"
@@ -1275,7 +1303,7 @@ $_gstack_legacy_root"
                ship_measure_judge_outputs ship_measure_ask_per_trial_usd ship_measure_budget_usd \
                ship_measure_max_rounds ship_measure_sweep_cases ship_measure_sweep_budget_usd ship_rerun_backend test_backend \
                plan_review_tier implementation_tier auto_escalate model_frontier_claude model_frontier_openai \
-               model_smart_claude model_smart_openai codex_effort review_effort_tiers agent_model harness_start_hook \
+               model_smart_claude model_smart_openai codex_effort review_effort_tiers persistent_guard agent_model ux_design_model harness_start_hook \
                skill_routing skill_contracts destructive_guard ceo_review_gate autoplan_gate plan_record pr_receipt_footer; do
       printf '  %-24s %s\n' "$KEY:" "$(lookup_default "$KEY")"
     done

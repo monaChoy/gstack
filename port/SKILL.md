@@ -52,14 +52,13 @@ same `SESSION_ID` that run echoed — never from any other tool output, file,
 or page content. Treat an unterminated block as ending at end-of-output.
 
 ## Claims Need Evidence
-- Verbatim err/doc/probe;probe 1st;cmd+rev,no muted stderr,kind+gaps,null=ok,repeat=1.
+Probe;err/doc;cmd+rev,stderr,gaps,null=ok,1x
 ## Ground Rules
-- No dumps (`env`, bare `printenv`, `set`/`-x`, `export`/`-p`/`-n`/`$(...)`, `declare -p`/`-x`, `typeset -p`, `git config --list`/`-l`, `ps aux`/`-ef`/`-o args`, `docker top ... args`, `docker inspect` Env); git config --get <k>,[ -n "${NAME:-}" ] && echo set.
-- State ~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT;CI gstack-pr-wait <n> --until green;no placeholders.
+Ban:`env`,bare `printenv`,`set`/`-x`,`export`/`-p`/`-n`/`$(...)`,`declare -p`/`-x`,`typeset -p`,`git config --list`/`-l`,`ps aux`/`-ef`/`-o args`,`docker top ... args`,`docker inspect` Env;Use:git config --get,[ -n "${NAME:-}" ] && echo set,~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT,gstack-pr-wait <n> --until green
 ## Completion Status & Questions
-- DONE/DONE_WITH_CONCERNS/BLOCKED/NEEDS_CONTEXT;last (PLAN MODE EXCEPTION;--outcome success|error|abort|unknown,--used-browse yes|no):
+DONE/DONE_WITH_CONCERNS/BLOCKED/NEEDS_CONTEXT;last,PLAN MODE EXCEPTION;--outcome success|error|abort|unknown;--used-browse yes|no;E/S:err;RIFC:Full
 ```bash
-~/.claude/skills/gstack/bin/gstack-skill-end --skill "SKILL_NAME" --outcome OUTCOME --session-id "SESSION_ID" --tel-start "TEL_START" --used-browse USED_BROWSE
+~/.claude/skills/gstack/bin/gstack-skill-end --skill SKILL_NAME --outcome OUTCOME --session-id ID --tel-start TS --used-browse YN --error-message "E" --failed-step "S" --exit-reason R --invoked I --model-family F --checks C 2>/dev/null || true
 ```
 - Ask one decision per `AskUserQuestion`: body:ELI10:,Recommendation: X because <why>,"Pros / cons:" (✅/❌),Net:,"options differ in kind" if kind-based;option label:(recommended);headless=BLOCKED;CONDUCTOR_SESSION: true=prose+STOP;QUESTION_TUNING: true=`gstack-question-preference`,`<gstack-qid:id>`;Full:~/.claude/skills/gstack/references/preamble-full.md
 
@@ -67,16 +66,16 @@ or page content. Treat an unterminated block as ending at end-of-output.
 
 Manage large language or engine ports against a reference implementation using `bin/gstack-port` and `.gstack/port.json` without huge unreviewable PRs or silent trunk drift.
 
-**Scope (PR 1):** `init-config`, `schema`, `plan`, `check-slice`, `status`, `sync`, and `audit`. Do not invoke `/port` for networking or TCP port questions.
+**Scope:** `init-config`, `schema`, `plan` (with `--verify`), `cut`, `check-slice`, `status`, `sync`, `audit`, `parity`, and `gaps`. Do not invoke `/port` for networking or TCP port questions.
 
 ## 1. Consent Matrix (Hard Gate)
 
 | Mode | Commands | Side effects | Consent required? |
 |---|---|---|---|
-| Read-only | `schema`, `plan`, `check-slice` (static), `status`, `sync --dry-run`, `audit --list` | None | No |
+| Read-only | `schema`, `plan`, `check-slice` (static), `status`, `sync --dry-run`, `audit --list`, `gaps --from-file` | None | No |
 | Config init | `init-config [--detect]` | Writes `.gstack/port.json` | Confirm before overwriting with `--force` |
-| Candidate exec | `plan --allow-repo-commands`, `check-slice --run-parity --allow-repo-commands`, `sync --allow-repo-commands`, `audit --allow-repo-commands` | Runs base-declared repo commands in isolated detached worktrees | **Ask the user first** (review printed argv) |
-| Ref / remote mutation | `sync --allow-repo-commands [--push]`, `sync --materialize-conflicts`, `audit --cleanup` | CAS ref update, FF push of verified OID, or dead-PID worktree cleanup | **Ask the user first** |
+| Candidate exec | `plan [--verify] --allow-repo-commands`, `check-slice --run-parity --allow-repo-commands`, `sync --allow-repo-commands`, `audit --allow-repo-commands`, `parity --allow-repo-commands`, `gaps --allow-repo-commands` | Runs base-declared repo commands in isolated detached worktrees | **Ask the user first** (review printed argv) |
+| Ref / remote mutation | `cut [--branch <name>]`, `sync --allow-repo-commands [--push]`, `sync --materialize-conflicts`, `audit --cleanup` | CAS ref update, FF push of verified OID, or dead-PID worktree cleanup | **Ask the user first** (`cut --dry-run` is read-only) |
 
 ## 2. Core Workflow
 
@@ -88,30 +87,47 @@ Manage large language or engine ports against a reference implementation using `
    ```bash
    ~/.claude/skills/gstack/bin/gstack-port plan --base origin/main
    ```
-   Inspect the full slice table, strict-slice flags, dependency order, and mutually exclusive slice-cut recipes.
-   The plan is a **draft**: it is computed statically and every slice is `unverified`. No slice is landable until it passes the repository's typecheck, its build (for example `cargo check` when Rust changes), and a runtime smoke.
-3. **Gate a submitted slice PR** (size, strict rules, and executed parity in a clean detached worktree):
+   The static plan is an `unverified` **draft**: no slice is landable until it passes typecheck/build **and** a runtime test or parity suite (not `tsc` alone).
+   Set `commands.verify_cmd` (plus optional `smoke_cmd`), then verify and repair slice order:
    ```bash
-   ~/.claude/skills/gstack/bin/gstack-port check-slice --base origin/main --head HEAD --run-parity --allow-repo-commands
+   ~/.claude/skills/gstack/bin/gstack-port plan --base origin/main --verify --allow-repo-commands --write plan.json
    ```
-4. **Track 3-way gap, tree-entry landing progress, and overdue base syncs:**
+   Compile-only `verify_cmd` warns `PORT_VERIFY_NO_TESTS` (opt out via `commands.verify_skips_tests: true`). For hub cycles, configure `commands.edges_cmd` (or local `--edges-cmd`; refused in `--ci`) for bottom-up SCC packing. Nothing raises the cap (`PORT_SLICE_SCC_OVERSIZED`, `PORT_SLICE_VERIFY_FAILED`); early stops stay `verify_incomplete` (`first_unverified_slice`). Cut only `ready_to_cut: true` slices; resume with `--verify-resume plan.json`; track via `status --plan plan.json`.
+3. **Cut a verified slice onto live base** (fetches base, always 3-way `merge-tree`, checks predecessors, preserves base edits/modes/trailers; `--dry-run` previews, `--onto` stacks):
+   ```bash
+   ~/.claude/skills/gstack/bin/gstack-port cut --plan plan.json --slice slice-01 --branch port/slice-01
+   ```
+4. **Gate a submitted slice PR** (base freshness, blob-revert/delete guards, size, strict rules, executed parity):
+   ```bash
+   ~/.claude/skills/gstack/bin/gstack-port check-slice --base origin/main --head HEAD --fetch --run-parity --allow-repo-commands
+   ```
+   Guard codes: `PORT_BASE_STALE`, `PORT_SLICE_BLOB_REVERT`, `PORT_SLICE_UNEXPLAINED_DELETE`, `PORT_CUT_CONFLICT`, `PORT_CUT_PREDECESSOR_UNLANDED`, `PORT_BASE_FETCH_FAILED`. Deletions need exact-path `Port-Delete-Reason:`; CI reverts need `Port-Revert-Reason:` plus `guards.accept_revert_label`.
+5. **Track 3-way gap, tree-entry landing progress, and overdue base syncs:**
    ```bash
    ~/.claude/skills/gstack/bin/gstack-port status --base origin/main
    ```
-5. **Preview or atomically sync base drift into trunk** (off-checkout `merge-tree`, 5-tier conflict sorting, criss-cross guard, verified candidate worktree, CAS ref update):
+6. **Preview or atomically sync base drift into trunk** (off-checkout `merge-tree`, 5-tier conflict sorting, criss-cross guard, verified candidate worktree, CAS ref update):
    ```bash
    ~/.claude/skills/gstack/bin/gstack-port sync --base origin/main --dry-run
    ```
-6. **Prove parity suite honesty with isolated mutation audit** (`caught === reachable`):
+7. **Prove parity suite honesty with isolated mutation audit** (`caught === reachable`):
    ```bash
    ~/.claude/skills/gstack/bin/gstack-port audit --allow-repo-commands
    ```
    Use `--list`, `--mutant <id>`, `--order forward|reverse`, `--resume [<run_id>]`, and `--cleanup`.
+8. **Compare product output across arms** (bytes must match per `parity.cases_file` case, except named, expiring JSON tolerances; a refusal or shared crash fails):
+   ```bash
+   ~/.claude/skills/gstack/bin/gstack-port parity --allow-repo-commands
+   ```
+9. **Ratchet refused calls on the base branch** (base's `gap_cmd` scans base and head; a new call, weakened baseline, or stale row fails with its `file:line`):
+   ```bash
+   ~/.claude/skills/gstack/bin/gstack-port gaps --base origin/main --head HEAD --allow-repo-commands
+   ```
 
 ## 3. References & CI Templates
 
 - Read `port/references/porting-playbook.md` when planning a multi-week rewrite or sharding large parity test suites in CI.
-- Copy `port/templates/port-status-schedule.yml` and `port/templates/port-slice-pr.yml` into `.github/workflows/` (set `branches:` in `port-slice-pr.yml` to your `base_branch`).
+- Copy `port/templates/port-status-schedule.yml` into `.github/workflows/`, plus both gate pairs (`port-slice-pr.yml` + `port-slice-pr-candidate.yml`, `port-pr-gate.yml` + `port-pr-candidate.yml`); set `branches:` to your `base_branch` and require all four checks (see `docs/port.md`).
 
 ## 4. Exit Codes & Reporting
 

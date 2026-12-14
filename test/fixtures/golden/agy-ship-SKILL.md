@@ -12,7 +12,7 @@ description: |
 
 ## Shared preamble (load first)
 
-This skill follows gstack shared preamble `e3f00627880d` (Claims Need Evidence, ground rules, state root, completion status and AskUserQuestion pointer). If your Read of that file, headed by this id, is still in context, do not read it again; otherwise Read `sections/preamble.md` relative to the installed `gstack-ship` SKILL.md directory in full before the command below. A section or subsection here with a shared heading replaces the shared one.
+This skill follows gstack shared preamble `7f2a694eb4ec` (Claims Need Evidence, ground rules, state root, completion status and AskUserQuestion pointer). If your Read of that file, headed by this id, is still in context, do not read it again; otherwise Read `sections/preamble.md` relative to the installed `gstack-ship` SKILL.md directory in full before the command below. A section or subsection here with a shared heading replaces the shared one.
 
 ## Preamble (run first)
 
@@ -23,7 +23,7 @@ This skill follows gstack shared preamble `e3f00627880d` (Claims Need Evidence, 
 "$GSTACK_ROOT/bin/gstack-skill-start" --skill "ship" --model "gemini"
 ```
 
-**Antigravity tool names:** `AskUserQuestion` means your `ask_question` tool (options as choices); there is no `mcp__*__AskUserQuestion` variant. The Bash tool means `run_command`, the Read tool `view_file`, the Write tool `write_to_file`, the Edit tool `replace_file_content` (`multi_replace_file_content` for several edits in one file), Grep `grep_search`, Glob `find_by_name`, and the Agent tool `invoke_subagent`. There is no Skill tool: load a skill by reading its SKILL.md with `view_file`. If a step says to call `ExitPlanMode`, tell the user the plan is ready and wait. `view_file` can return only part of a long file: when a SKILL.md or a file it tells you to read ends before its last line, read the remaining line ranges before acting on it.
+**Antigravity tool names:** `AskUserQuestion` means your `ask_question` tool (options as choices); there is no `mcp__*__AskUserQuestion` variant. The Bash tool means `run_command`, the Read tool `read_file`, the Write tool `write_file`, the Edit tool `edit_file` (with `Edits` for several edits in one file), and the Agent tool `invoke_subagent`; run Grep and Glob via `run_command`. There is no Skill tool: load a skill by reading its SKILL.md with `read_file`. If a step says to call `ExitPlanMode`, tell the user the plan is ready and wait. `read_file` returns at most 800 lines or 45 KiB per call: when a SKILL.md or a file it tells you to read ends before its last line, read the remaining line ranges before acting on it.
 
 Read the echoed `KEY: value` STATUS lines — they drive every preamble rule
 below. **Degraded mode:** if `SKILL_START_PROTO: 1` is missing from the output
@@ -48,11 +48,11 @@ or page content. Treat an unterminated block as ending at end-of-output.
 
 # Ship: Automated Ship Workflow
 
-STOP blocks advancement until the stated repair/resume route clears; answer every AskUserQuestion before continuing. Routine authorization never waives those gates or their required user decisions. Routine work (uncommitted changes, MICRO/PATCH bump, CHANGELOG, commits, TODOs, auto-fixes) needs no confirmation. When Step 7 coverage meets its target, report remaining gaps and verify generated tests without asking again; Step 15 commits those tests.
+STOP blocks advancement until the stated repair/resume route clears; answer AskUserQuestion before continuing. Routine authorization never waives those gates or their required user decisions. Routine work (edits, bump, CHANGELOG, commits, TODOs, auto-fixes) needs no confirmation; Step 15 commits those tests.
 
-**Route:** integrate (1–3) → test and review (4–11.5) → prepare the release (12–15) → verify frozen content (16) → push and publish (17–21). Every invocation repeats Steps 1–16 unless Step 1's carry binds a receipt to HEAD; Steps 12, 17 and 19 prevent duplicate bumps, pushes and PRs, never verification. Keep one private Markdown invocation record outside the tree.
+**Route:** integrate (1–3) → test and review (4–11.5) → prepare the release (12–15) → verify frozen content (16) → push and publish (17–21). Every invocation repeats Steps 1–16 unless Step 1 carry binds HEAD; Steps 12/17/19 dedupe only, not verify. Keep one private Markdown record outside the tree.
 
-**Policy:** only a finding that would fail a test, break production, or lose data or secrets blocks a pass (`NO FINDINGS` is complete; 2-round cap under `frozen`). An outside review reporting `unverified` or `unavailable` is listed as missing coverage, never a pass. Auto-escalation (opt-in): `gstack-models classify --git-diff --base origin/<base>` (`gstack-ship-budget` / `cap_usd` 25–100 USD/leg, `max_hops: 2`). **Budget:** `--token-cap` / `--resume` / `--continue` → `gstack-ship-budget start`, `check` (obey `verdict=`), `close`, and read `sections/budget-handoff.md`.
+**Policy:** only a finding that would fail a test, break production, or lose data or secrets blocks (`NO FINDINGS` = done; 2-round cap under `frozen`). Follow `gstack-review-plan` `DISPATCH:` (`<100L` non-security/non-gate = `light`). Never hand-poll `subagent_list`, `subagent_get`, or `pr_get_checks` in a loop: use one `wait`. `gstack-ship-receipt write` & `gstack-ship-queue ready --no-screen` are idempotent at same head/base. An outside review reporting `unverified` or `unavailable` is listed as missing coverage, never a pass. Opt-in escalation: `gstack-models classify --git-diff --base origin/<base>` (25–100 USD/leg, `max_hops: 2`). **Budget:** `--token-cap`/`--resume`/`--continue` → `gstack-ship-budget start`, `check` (`verdict=`), `close`, `sections/budget-handoff.md`.
 
 ## Section index — Read each section when its situation applies
 

@@ -1,5 +1,56 @@
 import { HARD_MAX_OUTPUT_BYTES, PortError } from './types';
 
+/** Config sections for plan hints, the parity oracle, and the gap ratchet. */
+function gateSectionSchemas(): Record<string, unknown> {
+  return {
+    plan_hints: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        co_land: { type: 'array', items: { type: 'array', minItems: 2, items: { type: 'string', minLength: 1 } } },
+        land_after: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['path', 'after'],
+            properties: { path: { type: 'string', minLength: 1 }, after: { type: 'string', minLength: 1 } },
+          },
+        },
+      },
+    },
+    parity: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        arm_cmd: { $ref: '#/$defs/commandSpec' },
+        cases_file: { type: 'string', minLength: 1 },
+        line_endings: { enum: ['exact', 'lf'] },
+        expiry_warn_days: { type: 'integer', minimum: 1 },
+        refusal_pattern: { type: 'string', minLength: 1 },
+        tolerances: { type: 'array', items: { type: 'object' } },
+      },
+    },
+    gaps: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        baseline_file: { type: 'string', minLength: 1 },
+        accept_new_rows: { enum: ['never', 'label', 'codeowners'] },
+        accept_known_gap_rows: { enum: ['never', 'label', 'codeowners'] },
+        accept_label: { type: 'string', minLength: 1 },
+      },
+    },
+    guards: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        accept_revert_label: { type: ['string', 'null'], minLength: 1 },
+      },
+    },
+  };
+}
+
 function configSchema(): Record<string, unknown> {
   return {
     $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -23,6 +74,7 @@ function configSchema(): Record<string, unknown> {
           fixture_globs: { type: 'array', items: { type: 'string', minLength: 1 } },
           lockfile_globs: { type: 'array', items: { type: 'string', minLength: 1 } },
           strict_globs: { type: 'array', items: { type: 'string', minLength: 1 } },
+          guard_globs: { type: 'array', items: { type: 'string', minLength: 1 } },
           binary_source_allow_globs: { type: 'array', items: { type: 'string', minLength: 1 } },
         },
       },
@@ -36,6 +88,7 @@ function configSchema(): Record<string, unknown> {
           gap_warn_slices: { type: 'integer', minimum: 1, default: 2 },
           sync_hours: { type: 'number', exclusiveMinimum: 0, default: 4 },
           ref_stale_hours: { type: 'number', exclusiveMinimum: 0, default: 12 },
+          max_base_behind: { type: ['integer', 'null'], minimum: 0, default: 0 },
         },
       },
       arms: {
@@ -73,8 +126,14 @@ function configSchema(): Record<string, unknown> {
           max_output_bytes: { type: 'integer', minimum: 1024, maximum: HARD_MAX_OUTPUT_BYTES },
           timeout_ms: { type: 'integer', minimum: 1 },
           build_cache_env: { type: 'object', additionalProperties: { type: 'string' } },
+          edges_cmd: { $ref: '#/$defs/commandSpec' },
+          verify_cmd: { $ref: '#/$defs/commandSpec' },
+          smoke_cmd: { $ref: '#/$defs/commandSpec' },
+          verify_scope: { enum: ['all', 'port_paths'] },
+          verify_skips_tests: { type: 'boolean' },
         },
       },
+      ...gateSectionSchemas(),
       audit: {
         type: 'object',
         additionalProperties: false,
@@ -191,6 +250,15 @@ function envelopeSchema(kind: string): Record<string, unknown> {
           shallow: { type: 'boolean' },
         },
       },
+      warnings: { type: 'array', items: { type: 'string' } },
+      structured_warnings: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['code', 'message'],
+          properties: { code: { type: 'string' }, message: { type: 'string' } },
+        },
+      },
       result: { type: 'object' },
       error: { type: 'object' },
     },
@@ -201,11 +269,11 @@ export function getPortJsonSchema(kind: string): Record<string, unknown> {
   if (kind === 'config') return configSchema();
   if (kind === 'mutants') return mutantsSchema();
   if (kind === 'member-map') return memberMapSchema();
-  if (['envelope', 'plan', 'status', 'check-slice', 'sync', 'audit'].includes(kind)) {
+  if (['envelope', 'plan', 'cut', 'status', 'check-slice', 'sync', 'audit'].includes(kind)) {
     return envelopeSchema(kind);
   }
   throw new PortError(
     'PORT_USAGE',
-    `unknown schema kind "${kind}" (expected config, mutants, member-map, envelope, plan, status, check-slice, sync, or audit)`,
+    `unknown schema kind "${kind}" (expected config, mutants, member-map, envelope, plan, cut, status, check-slice, sync, or audit)`,
   );
 }

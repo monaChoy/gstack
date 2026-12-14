@@ -1728,3 +1728,485 @@ describe('lifecycle --help', () => {
     }
   });
 });
+
+describe('fork-diet fast-path parity and execve budget', () => {
+  test.skipIf(process.platform === 'win32')('gstack-git-fast.sh matches subprocess fallback across STATUS keys and worktree/marker edge cases', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-fast-parity-'));
+    try {
+      const fakeBinNoFast = path.join(tmp, 'bin-nofast');
+      fs.mkdirSync(fakeBinNoFast, { recursive: true });
+      for (const name of [
+        'gstack-skill-start', 'gstack-state-root.sh', 'gstack-harness-pid.sh',
+        'gstack-update-check', 'gstack-repo-mode', 'gstack-slug',
+        'gstack-lease', 'gstack-lock.sh', 'gstack-install-verdict.sh',
+        'gstack-config', 'gstack-session-kind', 'gstack-remote-identity.sh',
+        'gstack-timeline-log', 'gstack-brain-enqueue',
+      ]) {
+        const src = path.join(ROOT, 'bin', name);
+        if (fs.existsSync(src)) {
+          fs.copyFileSync(src, path.join(fakeBinNoFast, name));
+          if (!name.endsWith('.sh')) fs.chmodSync(path.join(fakeBinNoFast, name), 0o755);
+        }
+      }
+      const ghFast = path.join(tmp, 'gh-fast');
+      const ghSlow = path.join(tmp, 'gh-slow');
+      for (const gh of [ghFast, ghSlow]) {
+        fs.mkdirSync(gh, { recursive: true });
+        fs.writeFileSync(path.join(gh, 'config.yaml'), 'update_check: false\nproactive: off\nskill_prefix: true\nexplain_level: terse\n');
+        fs.writeFileSync(path.join(gh, '.activated'), '');
+      }
+      const norm = (s: string, gh: string) =>
+        s.replaceAll(gh, '<GH>')
+         .replaceAll(path.dirname(fakeBinNoFast), '<ROOT>')
+         .replaceAll(ROOT, '<ROOT>')
+         .replace(/SESSION_ID: [0-9]+-[0-9]+-[0-9a-f]+/g, 'SESSION_ID: <SID>')
+         .replace(/TEL_START: [0-9]+/g, 'TEL_START: <TS>')
+         .replace(/(GSTACK_INSTRUCTION_BEGIN: [a-zA-Z0-9._-]+) [0-9]+-[0-9]+-[0-9a-f]+/g, '$1 <SID>');
+      const baseEnv = {
+        PATH: process.env.PATH!,
+        HOME: tmp,
+        GSTACK_LEASE_DIR: path.join(tmp, 'leases'),
+      };
+      // Warm caches first then compare
+      for (let i = 0; i < 2; i++) {
+        const rFast = spawnSync(START, ['--skill', 'review', '--parent-pid', String(process.pid)], {
+          cwd: ROOT, env: { ...baseEnv, GSTACK_HOME: ghFast }, encoding: 'utf-8', timeout: 30_000,
+        });
+        const rSlow = spawnSync(path.join(fakeBinNoFast, 'gstack-skill-start'), ['--skill', 'review', '--parent-pid', String(process.pid)], {
+          cwd: ROOT, env: { ...baseEnv, GSTACK_HOME: ghSlow }, encoding: 'utf-8', timeout: 30_000,
+        });
+        expect(rFast.status).toBe(0);
+        expect(rSlow.status).toBe(0);
+        if (i === 1) {
+          expect(norm(rFast.stdout, ghFast)).toBe(norm(rSlow.stdout, ghSlow));
+        }
+      }
+
+      // Exercise gstack_fast_sessions stale pruning (>120m removed, fresh kept)
+      const sessDir = path.join(tmp, 'sessions');
+      fs.mkdirSync(sessDir, { recursive: true });
+      const staleFile = path.join(sessDir, '999991');
+      const freshFile = path.join(sessDir, '999992');
+      fs.writeFileSync(staleFile, '');
+      fs.writeFileSync(freshFile, '');
+      const oldSec = Math.floor(Date.now() / 1000) - 9000;
+      fs.utimesSync(staleFile, oldSec, oldSec);
+      const fastLib = path.join(ROOT, 'bin', 'gstack-git-fast.sh');
+      const sessRun = spawnSync('bash', ['-c', `. "${fastLib}"; gstack_fast_sessions "${sessDir}" "999993"; echo "$_gfs_count"`], {
+        encoding: 'utf-8', timeout: 15_000,
+      });
+      expect(sessRun.status).toBe(0);
+      expect(sessRun.stdout.trim()).toBe('2');
+      expect(fs.existsSync(staleFile)).toBe(false);
+      expect(fs.existsSync(freshFile)).toBe(true);
+      expect(fs.existsSync(path.join(sessDir, '999993'))).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  function traceSucceededExecs(
+    cmd: string,
+    args: string[],
+    opts: { cwd: string; env: Record<string, string>; timeout?: number },
+  ): { status: number | null; stdout: string; stderr: string; ptraceBlocked: boolean; execs: string[] } {
+    const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-strace-'));
+    try {
+      // -ff writes one trace file per PID so concurrent children never split
+      // execve lines across <unfinished ...> / <... execve resumed> pairs.
+      const r = spawnSync('strace', ['-ff', '-s', '256', '-e', 'trace=execve', '-o', path.join(traceDir, 't'), cmd, ...args], {
+        cwd: opts.cwd,
+        env: opts.env,
+        encoding: 'utf-8',
+        timeout: opts.timeout ?? 30_000,
+      });
+      const ptraceBlocked = r.status !== 0 && /Operation not permitted|ptrace/i.test(r.stderr ?? '');
+      const execs: string[] = [];
+      if (!ptraceBlocked) {
+        for (const name of fs.readdirSync(traceDir).sort()) {
+          const content = fs.readFileSync(path.join(traceDir, name), 'utf-8');
+          for (const line of content.split('\n')) {
+            if (line.includes('execve(') && line.endsWith(' = 0')) execs.push(line);
+          }
+        }
+      }
+      return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', ptraceBlocked, execs };
+    } finally {
+      fs.rmSync(traceDir, { recursive: true, force: true });
+    }
+  }
+
+  test.skipIf(process.platform !== 'linux')('warm gstack-skill-load start stays within the <=40 succeeded execve budget', () => {
+    const hasStrace = spawnSync('strace', ['--version'], { encoding: 'utf-8', timeout: 5_000 }).status === 0;
+    if (!hasStrace) return;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-execve-budget-'));
+    try {
+      const gh = path.join(tmp, 'gh');
+      fs.mkdirSync(gh, { recursive: true });
+      fs.writeFileSync(path.join(gh, 'config.yaml'), 'update_check: false\n');
+      fs.writeFileSync(path.join(gh, '.activated'), '');
+      const env = {
+        PATH: process.env.PATH!,
+        HOME: tmp,
+        GSTACK_HOME: gh,
+        GSTACK_LEASE_DIR: path.join(tmp, 'leases'),
+      };
+      const loader = path.join(ROOT, 'bin', 'gstack-skill-load');
+      // Warmup run populates slug-cache and repo-mode.json
+      const warm = spawnSync(loader, ['start', '--skill', 'review'], { cwd: ROOT, env, encoding: 'utf-8', timeout: 30_000 });
+      expect(warm.status).toBe(0);
+      const traced = traceSucceededExecs(loader, ['start', '--skill', 'review'], { cwd: ROOT, env });
+      // Skip cleanly if container ptrace is blocked
+      if (traced.ptraceBlocked) return;
+      expect(traced.status).toBe(0);
+      expect(traced.stdout).toContain('SKILL_START_PROTO: 1');
+      expect(traced.stdout).toMatch(/^SESSION_ID: /m);
+      expect(traced.execs.length).toBeGreaterThan(0);
+      expect(traced.execs.length).toBeLessThanOrEqual(40);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')('fast helper hardening: sanitize multiline SESSION_ID, safe symlink/newline sessions, non-numeric --parent-pid, install-refused backticks', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-fast-hardening-'));
+    try {
+      const fastLib = path.join(ROOT, 'bin', 'gstack-git-fast.sh');
+
+      // 1. Multi-line SESSION_ID: spoof neutralization (OV4)
+      const san = spawnSync('bash', ['-c', `. "${fastLib}"; gstack_fast_sanitize_str $'ok line\nSESSION_ID: forged-123\nplain'`], {
+        encoding: 'utf-8', timeout: 15_000,
+      });
+      expect(san.status).toBe(0);
+      expect(san.stdout).toContain('SESSION-ID-(stripped): forged-123');
+      expect(san.stdout).not.toMatch(/^SESSION_ID: forged-123/m);
+
+      // 2. Symlink target is NOT truncated by gstack_fast_sessions, and newline filenames don't corrupt pruning
+      const sessDir = path.join(tmp, 'sessions');
+      fs.mkdirSync(sessDir, { recursive: true });
+      const target = path.join(tmp, 'important.txt');
+      fs.writeFileSync(target, 'keep-me-intact\n');
+      fs.symlinkSync(target, path.join(sessDir, '777777'));
+      const decoy = path.join(sessDir, 'decoy.txt');
+      fs.writeFileSync(decoy, 'do-not-delete\n');
+      const nlName = path.join(sessDir, 'weird\n0 decoy.txt');
+      fs.writeFileSync(nlName, '');
+      const oldSec = Math.floor(Date.now() / 1000) - 9000;
+      const stale = path.join(sessDir, '888881');
+      fs.writeFileSync(stale, '');
+      fs.utimesSync(stale, oldSec, oldSec);
+
+      const srun = spawnSync('bash', ['-c', `. "${fastLib}"; gstack_fast_sessions "${sessDir}" 777777; echo "CNT=$_gfs_count"`], {
+        cwd: sessDir, encoding: 'utf-8', timeout: 15_000,
+      });
+      expect(srun.status).toBe(0);
+      expect(fs.readFileSync(target, 'utf-8')).toBe('keep-me-intact\n');
+      expect(fs.existsSync(decoy)).toBe(true);
+      expect(fs.existsSync(stale)).toBe(false);
+
+      // 3. Non-numeric --parent-pid is rejected (no path traversal file created)
+      const gh = path.join(tmp, 'gh');
+      fs.mkdirSync(gh, { recursive: true });
+      fs.writeFileSync(path.join(gh, 'config.yaml'), 'update_check: false\n');
+      const sentinel = path.join(gh, 'escape');
+      const badPid = spawnSync(path.join(ROOT, 'bin', 'gstack-skill-start'), [
+        '--skill', 'review', '--parent-pid', '../escape',
+      ], {
+        cwd: ROOT,
+        env: { PATH: process.env.PATH!, HOME: tmp, GSTACK_HOME: gh, GSTACK_LEASE_DIR: path.join(tmp, 'leases') },
+        encoding: 'utf-8',
+        timeout: 30_000,
+      });
+      expect(badPid.status).toBe(0);
+      expect(fs.existsSync(sentinel)).toBe(false);
+      expect(badPid.stdout).toMatch(/^SESSION_ID: [0-9]+-/m);
+
+      // 4. install-refused instruction preserves literal backticks around GSTACK_RESULT:
+      const script = fs.readFileSync(path.join(ROOT, 'bin', 'gstack-skill-start'), 'utf-8');
+      expect(script).toContain('and end with \\`$_ia_result\\`.');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')('fast path defers on worktree .gstack-project, .former-slugs, GIT_CEILING_DIRECTORIES, GSTACK_PROJECT_SLUG, and slug identity/branch-tag', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-fast-edge-'));
+    try {
+      const gh = path.join(tmp, 'gh');
+      fs.mkdirSync(gh, { recursive: true });
+      fs.writeFileSync(path.join(gh, 'config.yaml'), 'update_check: false\n');
+      fs.writeFileSync(path.join(gh, '.activated'), '');
+      const baseEnv: Record<string, string> = {
+        PATH: process.env.PATH!,
+        HOME: tmp,
+        GSTACK_HOME: gh,
+        GSTACK_LEASE_DIR: path.join(tmp, 'leases'),
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 't@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 't@example.com',
+      };
+
+      // Build repo with commit, add remote + .gstack-project, create external worktree
+      const mainRepo = path.join(tmp, 'mainrepo');
+      const wtRepo = path.join(tmp, 'extwt');
+      fs.mkdirSync(mainRepo, { recursive: true });
+      const g = (cwd: string, args: string[]) => {
+        const r = spawnSync('git', args, { cwd, env: baseEnv, encoding: 'utf-8', timeout: 15_000 });
+        expect(r.status, r.stderr).toBe(0);
+        return r.stdout.trim();
+      };
+      g(mainRepo, ['init', '-b', 'main']);
+      fs.writeFileSync(path.join(mainRepo, 'a.txt'), 'hi\n');
+      g(mainRepo, ['add', 'a.txt']);
+      g(mainRepo, ['commit', '-m', 'init']);
+
+      // Seed sticky cache before remote, then add remote + .gstack-project + external worktree
+      const slugBin = path.join(ROOT, 'bin', 'gstack-slug');
+      const startBin = path.join(ROOT, 'bin', 'gstack-skill-start');
+      expect(spawnSync(slugBin, ['--get', 'SLUG'], { cwd: mainRepo, env: baseEnv, encoding: 'utf-8', timeout: 15_000 }).stdout.trim()).toBe('mainrepo');
+      g(mainRepo, ['remote', 'add', 'origin', 'https://example.com/acme/widget.git']);
+      fs.writeFileSync(path.join(mainRepo, '.gstack-project'), '');
+      g(mainRepo, ['worktree', 'add', '-b', 'wt-br', wtRepo]);
+
+      // Warm repo-mode.json so fast path would have triggered if worktrees weren't deferred
+      const oldProjDir = path.join(gh, 'projects', 'mainrepo');
+      fs.mkdirSync(oldProjDir, { recursive: true });
+      fs.writeFileSync(path.join(oldProjDir, 'repo-mode.json'), '{"mode":"solo"}');
+      const expectedWtSlug = spawnSync(slugBin, ['--get', 'SLUG'], { cwd: wtRepo, env: baseEnv, encoding: 'utf-8', timeout: 15_000 }).stdout.trim();
+      expect(expectedWtSlug).toBe('acme-widget');
+
+      // Also seed learnings under acme-widget so skill-start proves it resolved the right bucket
+      fs.mkdirSync(path.join(gh, 'projects', 'acme-widget'), { recursive: true });
+      fs.writeFileSync(path.join(gh, 'projects', 'acme-widget', 'learnings.jsonl'), '{"k":1}\n');
+      const wtStart = spawnSync(startBin, ['--skill', 'review'], { cwd: wtRepo, env: baseEnv, encoding: 'utf-8', timeout: 30_000 });
+      expect(wtStart.status).toBe(0);
+      expect(wtStart.stdout).toContain('LEARNINGS: 1 entries loaded');
+
+      // GIT_CEILING_DIRECTORIES below mainRepo must report BRANCH: unknown, not enclosing repo branch
+      const subDir = path.join(mainRepo, 'sub');
+      fs.mkdirSync(subDir, { recursive: true });
+      const ceilRun = spawnSync(startBin, ['--skill', 'review'], {
+        cwd: subDir,
+        env: { ...baseEnv, GIT_CEILING_DIRECTORIES: mainRepo },
+        encoding: 'utf-8',
+        timeout: 30_000,
+      });
+      expect(ceilRun.status).toBe(0);
+      expect(ceilRun.stdout).toContain('BRANCH: unknown');
+
+      // GSTACK_PROJECT_SLUG pinned must NOT read repo-mode.json from unpinned slug bucket
+      const pinnedProjDir = path.join(gh, 'projects', 'custom-pin');
+      fs.mkdirSync(pinnedProjDir, { recursive: true });
+      fs.writeFileSync(path.join(pinnedProjDir, 'repo-mode.json'), '{"mode":"collaborative"}');
+      const pinRun = spawnSync(startBin, ['--skill', 'review'], {
+        cwd: mainRepo,
+        env: { ...baseEnv, GSTACK_PROJECT_SLUG: 'custom-pin' },
+        encoding: 'utf-8',
+        timeout: 30_000,
+      });
+      expect(pinRun.status).toBe(0);
+      expect(pinRun.stdout).toContain('REPO_MODE: collaborative');
+
+      // gstack-slug --identity with GSTACK_PROJECT_SLUG pinned and no origin resolves repo root, not subdir
+      const noOrigRepo = path.join(tmp, 'noorig');
+      const noOrigSub = path.join(noOrigRepo, 'nested', 'dir');
+      fs.mkdirSync(noOrigSub, { recursive: true });
+      g(noOrigRepo, ['init', '-b', 'main']);
+      fs.writeFileSync(path.join(noOrigRepo, 'f.txt'), '1\n');
+      g(noOrigRepo, ['add', 'f.txt']);
+      g(noOrigRepo, ['commit', '-m', 'init']);
+      const idRun = spawnSync(slugBin, ['--identity'], {
+        cwd: noOrigSub,
+        env: { ...baseEnv, GSTACK_PROJECT_SLUG: 'pinned-noorig' },
+        encoding: 'utf-8',
+        timeout: 15_000,
+      });
+      expect(idRun.status).toBe(0);
+      expect(idRun.stdout).toMatch(new RegExp(`^PROJECT_ROOT='?${fs.realpathSync(noOrigRepo).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'?$`, 'm'));
+
+      // Worktree with pre-#2767 folder-keyed cache entry surfaces .former-slugs migration reminder on warm start
+      const legacyWtSlug = 'old-wt-bucket';
+      fs.mkdirSync(path.join(gh, 'projects', legacyWtSlug), { recursive: true });
+      fs.writeFileSync(path.join(gh, 'projects', legacyWtSlug, 'learnings.jsonl'), '{"legacy":1}\n');
+      fs.writeFileSync(path.join(gh, 'slug-cache', wtRepo.replace(/\//g, '_')), `v2:${legacyWtSlug}`);
+      fs.rmSync(path.join(mainRepo, '.gstack-project'), { force: true });
+      fs.writeFileSync(path.join(gh, 'projects', 'mainrepo', 'repo-mode.json'), '{"mode":"solo"}');
+      const migrateRun = spawnSync(startBin, ['--skill', 'review'], { cwd: wtRepo, env: baseEnv, encoding: 'utf-8', timeout: 30_000 });
+      expect(migrateRun.status).toBe(0);
+      expect(migrateRun.stdout).toContain(`earlier data for this project is in projects/${legacyWtSlug}`);
+
+      // gstack-slug --get BRANCH matches git rev-parse --abbrev-ref HEAD when branch and tag collide
+      g(noOrigRepo, ['tag', 'main']);
+      const brRun = spawnSync(slugBin, ['--get', 'BRANCH'], {
+        cwd: noOrigRepo,
+        env: baseEnv,
+        encoding: 'utf-8',
+        timeout: 15_000,
+      });
+      expect(brRun.status).toBe(0);
+      expect(brRun.stdout.trim()).toBe('heads-main');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')('codex persistent guardrail emits once per class, survives sessions sweep without inflating SESSIONS, honors opt-outs, and respects execve budget', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-persist-start-'));
+    try {
+      const gh = path.join(tmp, 'gh');
+      const codexHome = path.join(tmp, 'codex');
+      fs.mkdirSync(gh, { recursive: true });
+      fs.writeFileSync(path.join(gh, 'config.yaml'), 'update_check: false\n');
+      fs.writeFileSync(path.join(gh, '.activated'), '');
+
+      const fxRaw = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'codex-persistent', 'tui-persistent.jsonl'), 'utf-8');
+      const threadId = JSON.parse(fxRaw.split('\n')[0]!).payload.id as string;
+      const now = new Date();
+      const pad2 = (n: number) => String(n).padStart(2, '0');
+      const dayDir = path.join(codexHome, 'sessions', String(now.getUTCFullYear()), pad2(now.getUTCMonth() + 1), pad2(now.getUTCDate()));
+      fs.mkdirSync(dayDir, { recursive: true });
+      fs.writeFileSync(path.join(dayDir, `rollout-2026-12-12T17-41-26-${threadId}.jsonl`), fxRaw);
+
+      // Seed a 3h-old claim in codex-persistent/ to prove 120m sessions/ sweep neither deletes it nor counts it in SESSIONS:
+      const persistDir = path.join(gh, 'codex-persistent');
+      fs.mkdirSync(persistDir, { recursive: true });
+      const oldClaim = path.join(persistDir, 'guard-earlier-thread-general');
+      fs.writeFileSync(oldClaim, '2026-12-12T14:00:00Z\n');
+      const threeHoursAgo = Math.floor(Date.now() / 1000) - 3 * 3600;
+      fs.utimesSync(oldClaim, threeHoursAgo, threeHoursAgo);
+
+      const baseEnv: Record<string, string> = {
+        PATH: process.env.PATH!,
+        HOME: tmp,
+        GSTACK_HOME: gh,
+        GSTACK_LEASE_DIR: path.join(tmp, 'leases'),
+        CODEX_HOME: codexHome,
+        CODEX_THREAD_ID: threadId,
+      };
+      const startBin = path.join(ROOT, 'bin', 'gstack-skill-start');
+
+      // 1. General class on review emits once and dedups on second run
+      const r1 = spawnSync(startBin, ['--skill', 'review', '--parent-pid', '7001'], { cwd: ROOT, env: baseEnv, encoding: 'utf-8', timeout: 30_000 });
+      expect(r1.status).toBe(0);
+      expect(r1.stdout).toContain('GSTACK_INSTRUCTION_BEGIN: codex-persistent-guard');
+      expect(r1.stdout).toContain('Note: Codex Persistent mode is active for this session (`gpt-6.3-astra`).');
+      expect(r1.stdout).toContain('/model --reasoning=high');
+      expect(r1.stdout).toMatch(/^SESSIONS: 1$/m);
+      expect(fs.existsSync(oldClaim)).toBe(true);
+
+      const r2 = spawnSync(startBin, ['--skill', 'qa', '--parent-pid', '7001'], { cwd: ROOT, env: baseEnv, encoding: 'utf-8', timeout: 30_000 });
+      expect(r2.status).toBe(0);
+      expect(r2.stdout).not.toContain('codex-persistent-guard');
+
+      // 2. Deploy-safety class on ship emits warning once and dedups on canary
+      const rShip = spawnSync(startBin, ['--skill', 'ship', '--parent-pid', '7001'], { cwd: ROOT, env: baseEnv, encoding: 'utf-8', timeout: 30_000 });
+      expect(rShip.status).toBe(0);
+      expect(rShip.stdout).toContain('GSTACK_INSTRUCTION_BEGIN: codex-persistent-guard');
+      expect(rShip.stdout).toContain('Warning: Codex Persistent mode is active for this session (no USD cap and auto-renewing 24h deadline).');
+
+      const rCanary = spawnSync(startBin, ['--skill', 'canary', '--parent-pid', '7001'], { cwd: ROOT, env: baseEnv, encoding: 'utf-8', timeout: 30_000 });
+      expect(rCanary.status).toBe(0);
+      expect(rCanary.stdout).not.toContain('codex-persistent-guard');
+
+      // 3. Vetoes: GSTACK_PLAN_MODE=active, GSTACK_CAPY=1, CI=1, CLAUDECODE=1, persistent_guard: "off" # comment
+      for (const [label, extraEnv, extraCfg] of [
+        ['plan-mode', { GSTACK_PLAN_MODE: 'active' }, ''],
+        ['capy', { GSTACK_CAPY: '1' }, ''],
+        ['ci', { CI: '1' }, ''],
+        ['claudecode', { CLAUDECODE: '1' }, ''],
+        ['config-off-comment', {}, 'persistent_guard: "off" # disabled\n'],
+      ] as Array<[string, Record<string, string>, string]>) {
+        const subGh = path.join(tmp, `gh-${label}`);
+        fs.mkdirSync(subGh, { recursive: true });
+        fs.writeFileSync(path.join(subGh, 'config.yaml'), `update_check: false\n${extraCfg}`);
+        fs.writeFileSync(path.join(subGh, '.activated'), '');
+        const rVeto = spawnSync(startBin, ['--skill', 'review', '--parent-pid', '7002'], {
+          cwd: ROOT,
+          env: { ...baseEnv, GSTACK_HOME: subGh, ...extraEnv },
+          encoding: 'utf-8',
+          timeout: 30_000,
+        });
+        expect(rVeto.status, label).toBe(0);
+        expect(rVeto.stdout, label).not.toContain('codex-persistent-guard');
+      }
+
+      // 4. Linux strace execve budget: <= 40 total succeeded execves on warm Codex
+      // non-persistent start (including shallow <5-commit checkouts where repo-mode
+      // stays uncached), 0 find/tr subprocesses, and 0 persistent-check subprocesses
+      // on already-claimed threads.
+      if (process.platform === 'linux' && spawnSync('strace', ['--version'], { encoding: 'utf-8', timeout: 5_000 }).status === 0) {
+        const highRaw = fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'codex-persistent', 'tui-high.jsonl'), 'utf-8');
+        const highTid = JSON.parse(highRaw.split('\n')[0]!).payload.id as string;
+        fs.writeFileSync(path.join(dayDir, `rollout-2026-12-12T17-41-32-${highTid}.jsonl`), highRaw);
+        const directBunPath = `${path.dirname(process.execPath)}:${process.env.PATH!}`;
+        const codexHighEnv = { ...baseEnv, PATH: directBunPath, CODEX_THREAD_ID: highTid };
+        const loader = path.join(ROOT, 'bin', 'gstack-skill-load');
+        const warm = spawnSync(loader, ['start', '--skill', 'review'], { cwd: ROOT, env: codexHighEnv, encoding: 'utf-8', timeout: 30_000 });
+        expect(warm.status).toBe(0);
+        const bashHasSrandom = spawnSync('bash', ['-c', 'test -n "${SRANDOM:-}"'], {
+          env: { PATH: directBunPath },
+          timeout: 5_000,
+        }).status === 0;
+        const traced = traceSucceededExecs(loader, ['start', '--skill', 'review'], { cwd: ROOT, env: codexHighEnv });
+        const claimedTrace = traceSucceededExecs(loader, ['start', '--skill', 'review'], { cwd: ROOT, env: { ...baseEnv, PATH: directBunPath } });
+        if (!traced.ptraceBlocked && !claimedTrace.ptraceBlocked) {
+          expect(traced.status).toBe(0);
+          expect(traced.stdout).not.toContain('codex-persistent-guard');
+          expect(claimedTrace.status).toBe(0);
+          expect(claimedTrace.execs.some((l) => l.includes('gstack-codex-persistent-check'))).toBe(false);
+          expect(traced.execs.length).toBeLessThanOrEqual(40);
+          expect(traced.execs.some((l) => l.includes('/tr"') && l.includes('\\0'))).toBe(false);
+          if (bashHasSrandom) expect(traced.execs.some((l) => l.includes('/tr"'))).toBe(false);
+          expect(traced.execs.some((l) => l.includes('/find"'))).toBe(false);
+          expect(traced.execs.filter((l) => l.includes('gstack-codex-persistent-check')).length).toBe(1);
+
+          // Shallow 1-commit checkout (<5 commits: repo-mode.json stays uncached, matching CI fetch-depth=1)
+          const shallowRepo = path.join(tmp, 'shallow-repo');
+          fs.mkdirSync(shallowRepo, { recursive: true });
+          const gitEnv: Record<string, string> = {
+            PATH: process.env.PATH!,
+            HOME: tmp,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+          };
+          const sg = (args: string[]) => {
+            const r = spawnSync('git', args, { cwd: shallowRepo, env: gitEnv, encoding: 'utf-8', timeout: 15_000 });
+            expect(r.status, r.stderr).toBe(0);
+          };
+          sg(['init', '-b', 'main']);
+          sg(['config', 'user.name', 'Test User']);
+          sg(['config', 'user.email', 'test@example.com']);
+          sg(['remote', 'add', 'origin', 'https://github.com/example/shallow-repo']);
+          fs.writeFileSync(path.join(shallowRepo, 'CLAUDE.md'), '# test\n## Skill routing\n');
+          sg(['add', 'CLAUDE.md']);
+          sg(['commit', '-m', 'shallow tip']);
+          const shallowGh = path.join(tmp, 'gh-shallow');
+          fs.mkdirSync(shallowGh, { recursive: true });
+          fs.writeFileSync(path.join(shallowGh, 'config.yaml'), 'update_check: false\n');
+          fs.writeFileSync(path.join(shallowGh, '.activated'), '');
+          const shallowEnv = { ...codexHighEnv, GSTACK_HOME: shallowGh };
+          const shallowWarm = spawnSync(loader, ['start', '--skill', 'review'], { cwd: shallowRepo, env: shallowEnv, encoding: 'utf-8', timeout: 30_000 });
+          expect(shallowWarm.status).toBe(0);
+          expect(shallowWarm.stdout).toContain('REPO_MODE: unknown');
+          const shallowTraced = traceSucceededExecs(loader, ['start', '--skill', 'review'], { cwd: shallowRepo, env: shallowEnv });
+          if (!shallowTraced.ptraceBlocked) {
+            expect(shallowTraced.status).toBe(0);
+            expect(shallowTraced.stdout).toContain('REPO_MODE: unknown');
+            expect(shallowTraced.execs.length).toBeLessThanOrEqual(40);
+            expect(shallowTraced.execs.some((l) => l.includes('/tr"') && l.includes('\\0'))).toBe(false);
+            if (bashHasSrandom) expect(shallowTraced.execs.some((l) => l.includes('/tr"'))).toBe(false);
+            expect(shallowTraced.execs.some((l) => l.includes('/find"'))).toBe(false);
+            expect(shallowTraced.execs.some((l) => l.includes('/awk"'))).toBe(false);
+            expect(shallowTraced.execs.some((l) => l.includes('/sed"'))).toBe(false);
+            expect(shallowTraced.execs.some((l) => l.includes('/head"'))).toBe(false);
+            expect(shallowTraced.execs.some((l) => l.includes('gstack-slug'))).toBe(false);
+            expect(shallowTraced.execs.filter((l) => l.includes('gstack-codex-persistent-check')).length).toBe(1);
+          }
+        }
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

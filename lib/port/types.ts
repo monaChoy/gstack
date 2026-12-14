@@ -11,6 +11,7 @@ export type PortCommandName =
   | 'init-config'
   | 'schema'
   | 'plan'
+  | 'cut'
   | 'check-slice'
   | 'status'
   | 'sync'
@@ -29,6 +30,7 @@ export interface ResolvedLimits {
   gap_warn_slices: number;
   sync_hours: number;
   ref_stale_hours: number;
+  max_base_behind: number | null;
 }
 
 export const DEFAULT_LIMITS: ResolvedLimits = {
@@ -38,6 +40,7 @@ export const DEFAULT_LIMITS: ResolvedLimits = {
   gap_warn_slices: 2,
   sync_hours: 4,
   ref_stale_hours: 12,
+  max_base_behind: 0,
 };
 
 export const KNOWN_FUTURE_KEYS: Readonly<Record<string, { minVersion: string; note: string }>> = {
@@ -53,6 +56,7 @@ export interface PortPathsConfig {
   fixture_globs?: string[];
   lockfile_globs?: string[];
   strict_globs?: string[];
+  guard_globs?: string[];
   binary_source_allow_globs?: string[];
 }
 
@@ -63,6 +67,11 @@ export interface PortLimitsConfig {
   gap_warn_slices?: number;
   sync_hours?: number;
   ref_stale_hours?: number;
+  max_base_behind?: number | null;
+}
+
+export interface PortGuardsConfig {
+  accept_revert_label?: string | null;
 }
 
 export interface PortArmsConfig {
@@ -93,13 +102,38 @@ export interface CommandSpec {
   bun_config?: string;
 }
 
+export type PortEdgeKind = 'type' | 'value' | 'implements' | 'import' | 'removes' | 'co_land' | 'order';
+
+export interface PortEdgeEndpoint {
+  path: string;
+  line?: number;
+  end_line?: number;
+  member?: string;
+  side?: 'trunk' | 'base';
+}
+
+export interface PortEdgeRecord {
+  /** Dependent endpoint: `from` uses/depends on `to`, so `to` must land before or with `from`. */
+  from: PortEdgeEndpoint;
+  /** Dependency endpoint: must land before or with `from`. */
+  to: PortEdgeEndpoint;
+  kind?: PortEdgeKind;
+  side?: 'trunk' | 'base';
+  bidirectional?: boolean;
+}
+
 export interface PortCommandsConfig {
   setup_cmd?: CommandSpec;
   build_cmd?: CommandSpec;
   deps_cmd?: CommandSpec;
+  edges_cmd?: CommandSpec;
   parity_test_cmd?: CommandSpec;
   gap_cmd?: CommandSpec;
   mutants_cmd?: CommandSpec;
+  verify_cmd?: CommandSpec;
+  smoke_cmd?: CommandSpec;
+  verify_scope?: 'all' | 'port_paths';
+  verify_skips_tests?: boolean;
   env_passthrough?: string[];
   max_output_bytes?: number;
   timeout_ms?: number;
@@ -129,6 +163,11 @@ export interface PortGapsConfig {
   accept_label?: string;
 }
 
+export interface PortPlanHints {
+  co_land?: string[][];
+  land_after?: Array<{ path: string; after: string }>;
+}
+
 export interface PortConfig {
   schema_version: 1;
   base_branch: string;
@@ -143,6 +182,8 @@ export interface PortConfig {
   audit?: PortAuditConfig;
   parity?: PortParityConfig;
   gaps?: PortGapsConfig;
+  guards?: PortGuardsConfig;
+  plan_hints?: PortPlanHints;
 }
 
 export interface LoadedPortConfig {
@@ -160,6 +201,7 @@ export interface LoadedPortConfig {
   trunkSha: string | null;
   shallow: boolean;
   warnings: string[];
+  structuredWarnings?: PortStructuredWarning[];
 }
 
 export interface PortRefs {
@@ -232,8 +274,33 @@ export interface SliceSpec {
   parity_files: string[];
   cut_mode: 'base_ancestor_of_trunk' | 'diverged_3way';
   cut_commands: string[];
-  /** A planned slice is never verified: the plan is static and runs no typecheck, build, or smoke. */
-  verification?: 'unverified';
+  /** 'verified' only after the repository's verify_cmd (and smoke_cmd, when set) passed on this slice stacked on every earlier one. */
+  verification?: 'unverified' | 'verified';
+  verified_tree?: string;
+  /** true only when this slice and every slice before it are verified; an unverified slice is never ready to cut. */
+  ready_to_cut?: boolean;
+}
+
+export interface PlanVerifyRepair {
+  slice: string;
+  action: 'pull' | 'defer' | 'bisect_defer' | 'split';
+  items: string[];
+  reason: string;
+}
+
+export interface PlanVerifySummary {
+  runs: number;
+  verified_slices: number;
+  total_slices: number;
+  /** id of the first slice that is not verified, or null when every slice is. */
+  first_unverified_slice: string | null;
+  smoke: boolean;
+  scope: 'all' | 'port_paths';
+  config_sha?: string;
+  repairs: PlanVerifyRepair[];
+  hint_notes: string[];
+  warnings?: PortStructuredWarning[];
+  unrepaired?: { items: string[]; diagnostics: string };
 }
 
 export interface OversizedScc {
@@ -248,9 +315,11 @@ export interface OversizedScc {
 }
 
 export interface PlanResult {
-  /** The static plan is a draft: no slice is landable until the repository's own checks pass on it. */
-  plan_status: 'draft';
+  /** 'draft' until plan --verify has passed the repository's own checks on every slice in order. */
+  plan_status: 'draft' | 'partial' | 'verified';
+  verify?: PlanVerifySummary;
   merge_base: string;
+  trunk_sha?: string;
   base_is_ancestor_of_trunk: boolean;
   line_count_mode: LineCountMode;
   cap_source_lines: number;
@@ -292,11 +361,53 @@ export interface SliceReceipt {
   config_sha: string;
 }
 
+export interface ScopedLabelApproval {
+  label: string;
+  fromRef: string;
+  toRef: string;
+  anchorRef?: string;
+}
+
+export interface BlobRevertFinding {
+  path: string;
+  kind: 'superseded_base_blob' | 'unsynced_trunk_overwrite' | 'base_changed_file_deleted';
+  reverted_to_oid?: string;
+  base_oid?: string;
+  superseding_commit?: string;
+  source_ref?: string;
+  detail: string;
+}
+
+export interface UnexplainedDeleteFinding {
+  path: string;
+  new_path?: string;
+  kind: 'test_deleted' | 'guard_deleted' | 'renamed_out' | 'type_changed' | 'unlisted_plan_deletion';
+  status: string;
+  detail: string;
+}
+
+export interface AcknowledgedGuardEntry {
+  path: string;
+  reason: string;
+  kind: 'delete' | 'revert';
+  accepted_by: string;
+}
+
+export interface ContentGuardResult {
+  history_floor: string | null;
+  blob_reverts: BlobRevertFinding[];
+  unexplained_deletions: UnexplainedDeleteFinding[];
+  acknowledged_deletions: AcknowledgedGuardEntry[];
+  acknowledged_reverts: AcknowledgedGuardEntry[];
+}
+
 export interface CheckSliceResult {
   head_ref: string;
   head_sha: string;
   tree_oid: string;
   merge_base: string;
+  behind_base: number;
+  max_base_behind: number | null;
   cap_source_lines: number;
   line_count_mode: LineCountMode;
   source_lines: number;
@@ -309,10 +420,34 @@ export interface CheckSliceResult {
   required_arms: string[];
   missing_arms: string[];
   uncountable_sources: string[];
+  blob_reverts: BlobRevertFinding[];
+  unexplained_deletions: UnexplainedDeleteFinding[];
+  acknowledged_deletions: AcknowledgedGuardEntry[];
+  acknowledged_reverts: AcknowledgedGuardEntry[];
   parity_executed: boolean;
   arm_results: SliceParityArmResult[];
   receipt_path?: string;
   receipt_verified?: boolean;
+}
+
+export interface CutResult {
+  slice_id: string;
+  plan_path: string;
+  branch: string;
+  dry_run: boolean;
+  base_ref: string;
+  base_sha: string;
+  onto_ref: string;
+  onto_sha: string;
+  pre_slice_tree: string;
+  post_slice_tree: string;
+  merged_tree: string | null;
+  commit_sha: string | null;
+  behind_base: number;
+  ref_state: 'updated' | 'dry_run' | 'unchanged';
+  conflicts: string[];
+  unlanded_predecessors: Array<{ slice_id: string; paths: string[] }>;
+  slice_check?: CheckSliceResult;
 }
 
 export interface StatusGapBucket {
@@ -326,6 +461,22 @@ export interface StatusSliceProgress {
   paths_checked: number;
   landed: boolean;
   unlanded_paths: string[];
+  /** present only when status read a saved plan (--plan). */
+  verification?: 'unverified' | 'verified';
+  ready_to_cut?: boolean;
+}
+
+export interface StatusPlanFile {
+  plan_status: 'draft' | 'partial' | 'verified';
+  merge_base: string;
+  trunk_sha: string;
+  /** false when the merge base or trunk commit moved after the plan was written. */
+  current: boolean;
+  verified_slices: number;
+  total_slices: number;
+  first_unverified_slice: string | null;
+  /** slice ids whose source_lines exceed the active cap; omitted when every slice fits. */
+  over_cap_slices?: string[];
 }
 
 export interface StatusResult {
@@ -341,6 +492,12 @@ export interface StatusResult {
   slices_landed: number | null;
   unlanded_slices: number;
   slice_progress: StatusSliceProgress[];
+  /** 'static' recomputes the plan without repository commands; 'plan_file' uses the slices of the plan given with --plan. */
+  plan_source: 'static' | 'plan_file';
+  plan_file?: StatusPlanFile;
+  plan_note?: string;
+  /** first slice that has not landed, or null when all have. */
+  next_slice: string | null;
   plan_error?: string;
   open_slices: number | null;
   max_open_slices: number;
@@ -467,6 +624,13 @@ export interface PortJsonError {
   max_retries: number;
 }
 
+export type PortWarningCode = 'PORT_VERIFY_NO_TESTS';
+
+export interface PortStructuredWarning {
+  code: PortWarningCode;
+  message: string;
+}
+
 export interface PortJsonEnvelope {
   schema_version: 1;
   command: PortCommandName;
@@ -476,6 +640,11 @@ export interface PortJsonEnvelope {
   trust: PortTrustMode;
   refs: PortRefs;
   warnings?: string[];
+  structured_warnings?: PortStructuredWarning[];
+  status?: 'verify_incomplete';
+  first_unverified_slice?: string;
+  verified_slices?: number;
+  total_slices?: number;
   result?: unknown;
   error?: PortJsonError;
 }

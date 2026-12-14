@@ -260,8 +260,14 @@ A parent bounds a /gstack-ship run with `--token-cap <n>` (or `GSTACK_SHIP_TOKEN
 It is an admission cap: /gstack-ship meters usage, reserves every step and dispatch
 batch before it starts, and stops `status=incomplete` with a `RECOVER:` line
 instead of starting work that would cross the cap. Long runs hand Steps 9–11.5
-and 12–22 to fresh-context children. The flow, the BUDGET line and the result
-codes are in [ship-budget.md](ship-budget.md).
+and 12–22 to fresh-context children. Size one total upfront budget covering build,
+review/verification, closeout, and restart rather than fragmented sub-caps. On a cap stop,
+audit existing receipts, prior findings (including triaged notes), CI, and remaining work
+first; under a crew, routine in-scope cap adjustments within crew share belong to the
+Captain (share gaps to the workflow/org orchestrator) through the supported `resume
+--approved-by --words` command—never an owner picker—while explicit owner-set caps, external
+spend, and other owner-only holds remain with the owner. The flow, the BUDGET line and the
+result codes are in [ship-budget.md](ship-budget.md).
 
 ### The outside voice on Capy
 
@@ -481,7 +487,8 @@ checks its prompt.
    gstack-gate parse <dir>/gate.json --reply "rec except d3b" --gate-rev 1 --json
    gstack-gate decisions <dir>/gate.json --reply "rec except d3b" --gate-rev 1 >> <dir>/decisions.jsonl
    ```
-   A stale revision is `GATE_REV_STALE` and a reply with unparsed tokens is
+   A stale revision is `GATE_REV_STALE` and a reply with unparsed tokens, or
+   a truncated `except` with no tokens after it (`rec except`), is
    `GATE_REPLY_UNPARSED`; both exit `1` and write nothing.
 5. **Read findings and tasks without the prose.**
    ```bash
@@ -537,7 +544,12 @@ The example above is the full run. The first `next` also takes `--kind`:
   (`GSTACK_CAPY=1`) that names no kind, is the lean run. The run is the `eng`
   phase alone with one native reviewer, whose prompt merges the CEO and Eng
   lenses (Design and DX only when scope detects them) and always asks "Any
-  outside terms, licences or rights involved?". Each lens is short: the eng
+  outside terms, licences or rights involved?". Its CEO lens also asks the
+  zero-LLM baseline question ("What does a deterministic (zero-LLM) baseline
+  get, and what measured delta justifies LLM latency and tokens?"), which the
+  CEO phase's native and outside prompts in `--full` and `--ceo-only` runs ask
+  too (`ZERO_LLM_BASELINE` in `lib/autoplan-prompts.ts`); `--kind fix` runs no
+  review, so it never asks. Each lens is short: the eng
   lens is a five-question brief plus plan-eng-review's 36-line checklist when
   the run is unattended or `--light`, the
   others a one-paragraph role and that skill's checklist (CEO 37 lines, design
@@ -1243,3 +1255,15 @@ and `status: "pending"`, named in the handoff, never taken.
 
 `/gstack-ship`'s handoff section (`ship/sections/handoff.md`) points here, so a lane
 reads the grant where it reports done.
+
+## Time-budget guard for bounded runners
+
+Export an explicit Unix epoch deadline so standalone `/review`, `/learn`, and standalone outside-voice calls stop cleanly before a container wall-clock kill (inactive when unset; `/gstack-ship` is never clamped):
+
+```bash
+export GSTACK_DEADLINE_EPOCH=$(( $(date +%s) + 1200 ))
+# Optional escape hatch for a single run:
+export GSTACK_TIME_BUDGET=off
+```
+
+`bin/gstack-skill-start` prints one of three states: `TIME_BUDGET: skip` (`<= 120s`, skips `/learn` or logs an incomplete `--skip-record` for `/review`), `TIME_BUDGET: low` (`121..300s`, inline-only `/review` with outside voice skipped and `<= 1` fast `/learn` log), or `TIME_BUDGET: normal` (`> 300s`). Standalone outside-voice launchers reserve `180s` for wrap-up and skip below `240s` remaining.

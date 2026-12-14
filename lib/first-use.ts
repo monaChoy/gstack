@@ -27,6 +27,9 @@ import { isGitHubHttpsUrl, probePrivateGitHubLink, type GitHubLinkProbe, type Gi
 export { isGitHubHttpsUrl, parseGitHubUrl, probePrivateGitHubLink, type GitHubLinkProbe, type GitHubProbeResult, type ProbeCommandResult, type ProbeCommandRunner } from './first-use-github-probe';
 import { AppUsageError, parseStateFile, parseViewport, parseWaiverFile, type AppStateInput, type AppWaiver } from './design-lint/app-input';
 import { ruleMeta } from './design-lint/rules/ids';
+import { MODEL_FAMILIES, PARTICLE_MODEL_RE } from './model-families';
+import { checkVisualGate, type VisualGateReceipt } from './first-use-visual-gate';
+export { checkVisualGate, detectImageFormat, inspectImage, isUiPlatform, KNOWN_VISUAL_JUDGE_FAMILIES, knownVisualJudgeFamily, MIN_SCREENSHOT_DIMENSION, parseVisualGateCli, recommendedVisualJudges, recordVisualGate, uiBuilderOf, UI_PLATFORMS, type BenchmarkSource, type ImageInfo, type ParsedVisualGateCli, type UiPlatform, type VisualBenchmark, type VisualDefect, type VisualDefectCategory, type VisualDefectSeverity, type VisualDefectStatus, type VisualGateCheckResult, type VisualGateInput, type VisualGateReceipt, type VisualImageFormat, type VisualJudge, type VisualJudgeInput, type VisualJudgeVerdict, type VisualScreenshotEvidence, type VisualScreenshotInput } from './first-use-visual-gate';
 
 export const FIRST_USE_ACTIONS = 5;
 export const LINK_FRESH_MS = 15 * 60 * 1000;
@@ -62,7 +65,7 @@ export interface Manifest {
   schema_version: 3; kind: 'first-use-manifest'; app: string; created_at: string;
   source: { path: string; rows_sha256: string }; quotes: FrozenQuote[]; actions: FrozenAction[]; steps: FrozenStep[];
   try_text: string; try_sha256: string; build: BuildId & { fingerprint: string }; phone_build?: string; play: PlaySpec; holding: Holding;
-  builder: { model: string; family: string }; checker: { model: string; family: string }; full_house?: FrozenFullHouse;
+  builder: { model: string; family: string }; ui_builder?: { model: string; family: string }; checker: { model: string; family: string }; full_house?: FrozenFullHouse;
 }
 export interface StepResult {
   schema_version: 2; kind: 'first-use-result'; step: number; step_text: string; step_kind: FrozenStep['kind']; build_fingerprint: string; at: string;
@@ -78,10 +81,17 @@ export interface LinkReceipt { schema_version: 1; kind: 'first-use-link'; url: s
 export interface Prediction { schema_version: 1; kind: 'first-use-prediction'; score: number; why: string; by: { model: string; family: string }; at: string; build_fingerprint: string }
 export interface OwnerScore { schema_version: 1; kind: 'first-use-owner-score'; score: number; words: string; by: string; at: string; build_fingerprint: string }
 
+const SHORT_FAMILY_ALIASES: ReadonlyMap<string, string> = new Map<string, string>([
+  ...MODEL_FAMILIES.map(entry => [entry.family, entry.provider === 'particle' ? 'deepseek' : entry.provider] as const),
+  ['particle-ai', 'deepseek'],
+  ['argon', 'google'],
+  ['hydrogen', 'google'],
+]);
+
 const FAMILY_WORDS: Array<[string, RegExp]> = [
   ['anthropic', /\b(claude|opus|sonnet|haiku|fable)\b/],
-  ['openai', /\b(gpt|codex|chatgpt)\b/],
-  ['google', /\bgemini\b/],
+  ['openai', /\b(gpt|codex|chatgpt|astra|sol|luna|terra)\b/],
+  ['google', /\b(gemini|carbon|neon|argon|hydrogen)\b/],
   ['xai', /\bgrok\b/],
   ['meta', /\b(llama|muse)\b/],
   ['deepseek', /\bdeepseek\b/],
@@ -94,12 +104,15 @@ const FAMILY_WORDS: Array<[string, RegExp]> = [
  * provider before the slash, or undefined.
  */
 export function modelFamily(model: string): string | undefined {
-  const s = model.trim().toLowerCase();
+  const s = model.trim().toLowerCase().replace(/\[[^\]\s]*\]$/, '').trim();
   if (!s) return undefined;
+  const alias = SHORT_FAMILY_ALIASES.get(s);
+  if (alias) return alias;
+  if (PARTICLE_MODEL_RE.test(s)) return 'deepseek';
   const slash = s.indexOf('/');
   const prefix = slash > 0 ? s.slice(0, slash) : s;
   if (FAMILY_WORDS.some(([f]) => f === prefix)) return prefix;
-  return FAMILY_WORDS.find(([, re]) => re.test(s))?.[0] ?? (slash > 0 ? prefix : undefined);
+  return FAMILY_WORDS.find(([, re]) => re.test(s))?.[0] ?? (slash > 0 ? (SHORT_FAMILY_ALIASES.get(prefix) ?? prefix) : undefined);
 }
 
 /** Checker free text as one plain line: Markdown links keep their text, HTML tags and line breaks go, at most NOTE_MAX characters. */
@@ -195,7 +208,7 @@ function freezeFullHouse(fh: FullHouse, playDir: string): Result<{ frozen: Froze
   }
 }
 
-export interface StartInput { root: string; app: string; planPath: string; build: Partial<BuildId>; phoneBuild?: string; play: unknown; playDir?: string; holding: Partial<Holding>; builder: string; checker: string; now?: Date }
+export interface StartInput { root: string; app: string; planPath: string; build: Partial<BuildId>; phoneBuild?: string; play: unknown; playDir?: string; holding: Partial<Holding>; builder: string; uiBuilder?: string; checker: string; now?: Date }
 /** Freezes the owner's quotes, the steps and the try-it text, and writes the run's manifest once; returns the run directory. */
 export function startRun(o: StartInput): Result<{ dir: string; manifest: Manifest }> {
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.app)) return fail('FIRST_USE_RECORD_INVALID', '--app must be a lowercase slug like ghome');
@@ -217,6 +230,13 @@ export function startRun(o: StartInput): Result<{ dir: string; manifest: Manifes
   const builder = modelFamily(o.builder), checker = modelFamily(o.checker);
   if (!builder || !checker) return fail('FIRST_USE_SAME_FAMILY', `unknown model family for ${!builder ? `--builder ${o.builder}` : `--checker ${o.checker}`}`);
   if (builder === checker) return fail('FIRST_USE_SAME_FAMILY', `builder and checker are both ${builder}`);
+  let ui_builder: { model: string; family: string } | undefined;
+  if (o.uiBuilder !== undefined) {
+    const uiFamily = modelFamily(o.uiBuilder);
+    if (!uiFamily) return fail('FIRST_USE_SAME_FAMILY', `unknown model family for --ui-builder ${o.uiBuilder}`);
+    if (uiFamily === checker) return fail('FIRST_USE_SAME_FAMILY', `ui-builder and checker are both ${checker}`);
+    ui_builder = { model: o.uiBuilder, family: uiFamily };
+  }
   const now = o.now ?? new Date();
   const steps: FrozenStep[] = [
     ...play.spec.steps.map((s, i) => ({ n: i + 1, kind: 'step' as const, text: s.text, writes: s.writes, ...(s.approved_write ? { approved_write: s.approved_write } : {}) })),
@@ -225,7 +245,7 @@ export function startRun(o: StartInput): Result<{ dir: string; manifest: Manifes
   ];
   const base = { schema_version: 3 as const, kind: 'first-use-manifest' as const, app: o.app, created_at: now.toISOString(),
     source: { path: path.resolve(o.planPath), rows_sha256: frozen.rows_sha256 }, quotes: frozen.quotes, actions: frozen.actions, steps,
-    build, ...(phone ? { phone_build: o.phoneBuild } : {}), play: play.spec, holding: holding.holding, builder: { model: o.builder, family: builder }, checker: { model: o.checker, family: checker },
+    build, ...(phone ? { phone_build: o.phoneBuild } : {}), play: play.spec, holding: holding.holding, builder: { model: o.builder, family: builder }, ...(ui_builder ? { ui_builder } : {}), checker: { model: o.checker, family: checker },
     ...(fullHouse ? { full_house: fullHouse.frozen } : {}) };
   const try_text = renderTryText(base);
   const manifest: Manifest = { ...base, try_text, try_sha256: sha256(try_text) };
@@ -385,7 +405,7 @@ function readDir<T>(dir: string): { rows: T[]; unreadable: string[] } {
 const newest = <T extends { at?: string; checked_at?: string }>(rows: T[]) => [...rows].sort((a, b) => (a.at ?? a.checked_at ?? '').localeCompare(b.at ?? b.checked_at ?? '')).at(-1);
 
 export interface StepVerdict { n: number; kind: FrozenStep['kind']; text: string; verdict: Verdict; line: string; notice?: string }
-export interface Decision { ok: boolean; reasons: string[]; manifest?: Manifest; passed: number; verdicts: StepVerdict[]; links: LinkReceipt[]; prediction?: Prediction; owner?: OwnerScore; layout?: LayoutReceipt }
+export interface Decision { ok: boolean; reasons: string[]; manifest?: Manifest; passed: number; verdicts: StepVerdict[]; links: LinkReceipt[]; prediction?: Prediction; owner?: OwnerScore; layout?: LayoutReceipt; visual_gate?: VisualGateReceipt }
 /**
  * Whether this run clears the build about to be sent: the same build, unchanged day-one rows and quotes, a newest result
  * with intact evidence for every step on the play spec's target, none wrong, broken or needing something an agent could
@@ -444,8 +464,10 @@ export function decide(dir: string, build: Partial<BuildId>, now: Date = new Dat
   else if (layout?.verdict === 'open') reasons.push(`full_house_open: ${layout.open} cut-off or overlapping text at the declared limits; first: ${layout.findings.find(x => !x.waiver)?.evidence ?? 'see gstack-first-use layout'}`);
   else if (layout?.verdict === 'incomplete') reasons.push(`full_house_incomplete: ${layout.code}: ${layout.incomplete[0] ? `${layout.incomplete[0].state} at ${layout.incomplete[0].viewport} was not measured (${layout.incomplete[0].detail})` : 'nothing was measured'}`);
   else if (layout && layout.verdict !== 'clean') reasons.push(`full_house_unchecked: the newest layout record has no clean, open or incomplete verdict (${String(layout.verdict)}); rerun gstack-first-use layout --run <dir>`);
+  const vg = checkVisualGate(dir, m);
+  reasons.push(...vg.reasons);
   const prediction = readJson<Prediction>(path.join(dir, 'prediction.json'));
   if (!prediction) reasons.push('no_predicted_score');
   const owner = newest(readDir<OwnerScore>(path.join(dir, 'owner')).rows);
-  return { ok: reasons.length === 0, reasons, manifest: m, passed, verdicts, links, prediction, owner, ...(layout ? { layout } : {}) };
+  return { ok: reasons.length === 0, reasons, manifest: m, passed, verdicts, links, prediction, owner, ...(layout ? { layout } : {}), ...(vg.receipt ? { visual_gate: vg.receipt } : {}) };
 }

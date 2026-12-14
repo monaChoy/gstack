@@ -2,7 +2,7 @@
  * Callers own prompts, opt-in rules, timeouts, gates, and native fallbacks.
  */
 import { toShellPath, type TemplateContext } from './types';
-import { CODEX_MODEL_CONFIG_FLAG, CODEX_SANDBOX_REF, CODEX_WEB_SEARCH_FLAG, codexPreflight, codexSelect } from './constants';
+import { CODEX_MODEL_CONFIG_FLAG, CODEX_SANDBOX_REF, CODEX_WEB_SEARCH_FLAG, GSTACK_NO_VOICE_SHELL_COND, GSTACK_OFFLINE_SHELL_COND, codexPreflight, codexSelect } from './constants';
 import { runtimeRootPrelude } from './runtime-root';
 
 export function outsideVoiceFor(ctx: Pick<TemplateContext, 'host'>) {
@@ -66,10 +66,10 @@ export function outsideVoicePreflight(ctx: TemplateContext, opts: { disabledBeha
     : `bun --no-env-file --config=/dev/null -e 'const {resolveClaudeCommand} = await import(process.argv[1]); process.exit(resolveClaudeCommand() ? 0 : 1)' "${bin}/../lib/claude-bin.ts"`;
   // The send binaries enforce codex_reviews (consent_missing); this read only spares a doomed call.
   // An unreadable config exits 2 with its fix on stderr and reads as disabled.
-  const config = `if ! _OUTSIDE_CFG=$("${bin}/gstack-config" get --stored codex_reviews) || [ "$_OUTSIDE_CFG" = disabled ]; then`;
+  const config = `if ${GSTACK_NO_VOICE_SHELL_COND} || ! _OUTSIDE_CFG=$("${bin}/gstack-config" get --stored codex_reviews) || [ "$_OUTSIDE_CFG" = disabled ]; then`;
   const readiness = `elif ( ${outsideVoiceGuard(ctx)}
 ); then
-  if ${probe}; then echo 'CODEX_MODE: ready'; else echo 'CODEX_MODE: not_installed'; fi
+  if ${GSTACK_OFFLINE_SHELL_COND}; then echo 'CODEX_MODE: offline'; elif ${probe}; then echo 'CODEX_MODE: ready'; else echo 'CODEX_MODE: not_installed'; fi
 else
   echo 'CODEX_MODE: under_current_harness'
 fi`;
@@ -101,6 +101,8 @@ export interface OutsideCommandOptions {
   role?: OutsideRole;
   /** /gstack-ship's dispatched voices: Codex's closing OUTSIDE_STATUS line names model= and family=, which collect needs to prove a second family (GST-4140). */
   provenance?: boolean;
+  /** Standalone /review (!isShip): enforce GSTACK_DEADLINE_EPOCH before diff prep and inside the runner. */
+  respectDeadline?: boolean;
 }
 
 /** One self-contained shell body. No shell functions/variables survive between blocks. */
@@ -128,13 +130,29 @@ _OUTSIDE_EXIT=0
 cat "$_OUTSIDE_TMP/text" 2>/dev/null || tail -n 20 "$_OUTSIDE_TMP/events"`
     : `_OUTSIDE_EXIT=0
 : >"$_OUTSIDE_TMP/stderr" || exit 1
-"${bin}/gstack-claude-code" --cwd "$_REPO_ROOT" --access ${opts.access ?? 'none'} --timeout-ms ${opts.timeoutMs}${opts.role ? ` --role ${opts.role}` : ''} <"$_OUTSIDE_INPUT" >"$_OUTSIDE_TMP/result.json" || _OUTSIDE_EXIT=$?
+"${bin}/gstack-claude-code" --cwd "$_REPO_ROOT" --access ${opts.access ?? 'none'} --timeout-ms ${opts.timeoutMs}${opts.role ? ` --role ${opts.role}` : ''}${opts.respectDeadline ? ' --respect-deadline' : ''} <"$_OUTSIDE_INPUT" >"$_OUTSIDE_TMP/result.json" || _OUTSIDE_EXIT=$?
 # Preserve session/usage/modelUsage from this JSON; multiple models have no invented primary.
 cat "$_OUTSIDE_TMP/result.json" || { [ "$_OUTSIDE_EXIT" -ne 0 ] || _OUTSIDE_EXIT=1; }
-bun --no-env-file --config=/dev/null -e 'const r=await Bun.file(process.argv[1]).json(); await Bun.write(process.argv[3],typeof r.stderr==="string"?r.stderr:""); if(r.status!=="completed" || typeof r.result!=="string" || !r.result.trim()) process.exit(1); await Bun.write(process.argv[2],r.result)' "$_OUTSIDE_TMP/result.json" "$_OUTSIDE_TMP/text" "$_OUTSIDE_TMP/stderr" || { [ "$_OUTSIDE_EXIT" -ne 0 ] || _OUTSIDE_EXIT=1; }`;
+${opts.respectDeadline ? `_OUTSIDE_SKIP=0
+bun --no-env-file --config=/dev/null -e 'const r=await Bun.file(process.argv[1]).json(); await Bun.write(process.argv[3],typeof r.stderr==="string"?r.stderr:""); if(r.status==="skipped") process.exit(42); if(r.status!=="completed" || typeof r.result!=="string" || !r.result.trim()) process.exit(1); await Bun.write(process.argv[2],r.result)' "$_OUTSIDE_TMP/result.json" "$_OUTSIDE_TMP/text" "$_OUTSIDE_TMP/stderr" || _OUTSIDE_SKIP=$?
+if [ "$_OUTSIDE_SKIP" -eq 42 ]; then echo 'OUTSIDE_STATUS: skipped reason=time_budget provider=claude-code host=${ctx.host}'; exit 0; fi
+[ "$_OUTSIDE_SKIP" -eq 0 ] || { [ "$_OUTSIDE_EXIT" -ne 0 ] || _OUTSIDE_EXIT=1; }` : `bun --no-env-file --config=/dev/null -e 'const r=await Bun.file(process.argv[1]).json(); await Bun.write(process.argv[3],typeof r.stderr==="string"?r.stderr:""); if(r.status!=="completed" || typeof r.result!=="string" || !r.result.trim()) process.exit(1); await Bun.write(process.argv[2],r.result)' "$_OUTSIDE_TMP/result.json" "$_OUTSIDE_TMP/text" "$_OUTSIDE_TMP/stderr" || { [ "$_OUTSIDE_EXIT" -ne 0 ] || _OUTSIDE_EXIT=1; }`}`;
+  const preDiffDeadline = v.id === 'claude-code' && opts.respectDeadline
+    ? `case "\${GSTACK_TIME_BUDGET:-}" in [oO][fF][fF]) ;; *)
+  if [[ "\${GSTACK_DEADLINE_EPOCH:-}" =~ ^[1-9][0-9]{8,10}$ ]]; then
+    _TB_REM=$(( 10#$GSTACK_DEADLINE_EPOCH - 10#$(date +%s) ))
+    if [ "$_TB_REM" -lt 240 ]; then
+      echo '{"status":"skipped","reason":"time_budget"}'
+      echo 'OUTSIDE_STATUS: skipped reason=time_budget provider=claude-code host=${ctx.host}'
+      exit 0
+    fi
+  fi ;;
+esac
+`
+    : '';
   return `${outsideVoiceGuard(ctx)}
 ${runtimeRootPrelude(ctx)}
-_REPO_ROOT=$(git rev-parse --show-toplevel) || { echo 'ERROR: not in a git repo' >&2; exit 1; }
+${preDiffDeadline}_REPO_ROOT=$(git rev-parse --show-toplevel) || { echo 'ERROR: not in a git repo' >&2; exit 1; }
 _OUTSIDE_TMP=$(mktemp -d "\${TMPDIR:-/tmp}/gstack-outside.XXXXXXXX") || exit 1
 trap 'rm -r "$_OUTSIDE_TMP"' EXIT
 _OUTSIDE_INPUT="$_OUTSIDE_TMP/prompt"
@@ -172,6 +190,8 @@ export function outsideVoiceInvocation(ctx: TemplateContext, requested: OutsideC
   const gateMs = opts.timeoutMs + OUTSIDE_CLEANUP_MS;
   const planRecommendation = ['plan-ceo-review', 'plan-eng-review'].includes(ctx.skillName)
     && (opts.gate ?? 'review') === 'review';
+  // ship and review sections are SHA-pinned by test/review-packets-removed.test.ts and already specify a standalone Recommendation line.
+  const pinnedReviewSkill = ctx.skillName === 'ship' || ctx.skillName === 'review';
   const completion = opts.gate === 'spec'
     ? 'Request exactly SCORE: N (integer 0-10) and AMBIGUITIES: ... (or NONE), as two distinct nonempty lines.'
     : opts.gate === 'structured'
@@ -179,8 +199,10 @@ export function outsideVoiceInvocation(ctx: TemplateContext, requested: OutsideC
       : opts.purpose === 'design-direction'
         ? 'Request a complete design proposal ending with Recommendation: <direction> because <product-specific reason>.'
         : planRecommendation
-          ? "Request severity (Critical, High, Medium or Low) per finding and the prompt's Recommendation and VERDICT lines."
-          : `Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and ${VERDICT_LAST_LINE}.`;
+          ? "Request severity (Critical, High, Medium or Low) per finding, a standalone Recommendation line directly above `VERDICT:`, and the prompt's VERDICT line."
+          : pinnedReviewSkill
+            ? `Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and ${VERDICT_LAST_LINE}.`
+            : `Request Critical/High/Medium/Low per finding, a Recommendation: <action> because <reason> line above \`VERDICT\`, and ${VERDICT_LAST_LINE}.`;
   const planPrompt = ['plan-ceo-review', 'plan-eng-review'].includes(ctx.skillName);
   const preparation = `${planPrompt
       ? 'Create a private prompt file: run `[ ! -L .gstack -a ! -L .gstack/tmp ] && mkdir -p -m700 .gstack/tmp && mktemp "$PWD/.gstack/tmp/gstack-plan-prompt.XXXXXX"` and keep the returned path. Use Write to put the **complete prompt and context**, including actual plan/spec/source, in it'
@@ -199,12 +221,12 @@ Use Bash \`timeout: ${gateMs}\`; show the full response in a \`tool-output\` fen
  * `OUTSIDE_STATUS: <status> ... pass=<pass>` on every outcome, so a model that rewrites the shell cannot drop the line
  * /review's Stop-hook contract (item outside-voice) reads from the Bash result.
  */
-export function outsideVoiceHelperInvocation(ctx: TemplateContext, opts: { pass: 'adversarial' | 'edge-case' | 'structured'; gate: 'review' | 'structured'; appendDiffBase?: string }): string {
+export function outsideVoiceHelperInvocation(ctx: TemplateContext, opts: { pass: 'adversarial' | 'edge-case' | 'structured'; gate: 'review' | 'structured'; appendDiffBase?: string; respectDeadline?: boolean }): string {
   const bin = toShellPath(ctx.paths.binDir);
   const completion = opts.gate === 'structured'
     ? `Put the filesystem boundary first. Request [P0]-[P3] severity tags and ${VERDICT_LAST_LINE}.`
     : `Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and ${VERDICT_LAST_LINE}.`;
-  const run = `"${bin}/gstack-outside-voice" run --runner codex-cli --pass ${opts.pass} --gate ${opts.gate} --effort high --timeout-ms ${OUTSIDE_GATE_MAX_MS - OUTSIDE_CLEANUP_MS} --show${opts.appendDiffBase ? ` --append-diff ${opts.appendDiffBase}` : ''} --prompt '<prepared-prompt-file>' --out "$_OUTSIDE_TMP/review.md"`;
+  const run = `"${bin}/gstack-outside-voice" run --runner codex-cli --pass ${opts.pass} --gate ${opts.gate} --effort high --timeout-ms ${OUTSIDE_GATE_MAX_MS - OUTSIDE_CLEANUP_MS} --show${opts.appendDiffBase ? ` --append-diff ${opts.appendDiffBase}` : ''}${opts.respectDeadline ? ' --respect-deadline' : ''} --prompt '<prepared-prompt-file>' --out "$_OUTSIDE_TMP/review.md"`;
   return `Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for \`<prepared-prompt-file>\`; never interpolate user text into shell source. ${completion}
 
 Run this block unchanged and never call \`codex\` yourself: \`gstack-outside-voice\` runs Codex, prints the review, \`VERDICT:\` and \`FINDINGS:\`, and on every outcome ends with its own \`OUTSIDE_STATUS: <status> ... pass=${opts.pass}\` line, the record the Stop check reads.
@@ -270,5 +292,6 @@ export function generateReviewInlineOutsidePreflight(ctx: TemplateContext): stri
   if (v.id === 'claude-code') {
     return `run \`gstack-review-precision preflight --host codex\` (Claude Code outside voice; read \`sections/edge-case-audit.md\` if \`ready\`/\`unverified\`/fail)`;
   }
-  return `run \`gstack-codex-probe preflight --native-review 2>/dev/null || gstack-review-precision preflight --host claude\` (\`edge-case-audit.md\` if \`ready\`/\`unverified\`/fail)`;
+  const preflightHost = ctx.host === 'gemini' ? 'gemini' : 'claude';
+  return `run \`gstack-codex-probe preflight --native-review 2>/dev/null || gstack-review-precision preflight --host ${preflightHost}\` (\`edge-case-audit.md\` if \`ready\`/\`unverified\`/fail)`;
 }

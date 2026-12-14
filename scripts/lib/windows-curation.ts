@@ -51,6 +51,10 @@ const WINDOWS_FRAGILE_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 // when possible; this list is for environment-/runtime-specific tests where
 // the failure mode is structural rather than detectable via source-file scan.
 export const KNOWN_WINDOWS_INCOMPATIBLE: Array<{ file: string; reason: string }> = [
+  { file: 'test/port-hardening.test.ts', reason: 'its fixtures need POSIX symlinks, O_NOFOLLOW hard-link checks, raw non-UTF-8 path bytes and newline filenames, none of which windows-latest NTFS checkouts can create; the hardened paths are exercised end to end on Linux and macOS' },
+  { file: 'test/port-parity-gaps.test.ts', reason: 'the plan --verify loop applies LF file-part patches with git apply --index inside a private worktree, which is unproven under windows-latest core.autocrlf; the parity, gaps and verify paths are exercised end to end on Linux and macOS' },
+  { file: 'test/port-verification-hardening.test.ts', reason: 'exercises plan --verify private worktree patch application and POSIX bun --config=/dev/null / linker diagnostic fixtures; the full adversarial suite runs on Linux and macOS' },
+  { file: 'test/port-cut-and-revert-guard.test.ts', reason: 'exercises POSIX symlinks (file-to-symlink type-change guard), executable 0o755 mode preservation across 3-way merge-tree cuts, and LF file_parts worktree materialization; the full cut and content-guard suite runs on Linux and macOS' },
   { file: 'test/ship-queue-land-direct.test.ts', reason: 'the same extensionless node gh shim as test/ship-queue-land.test.ts; windows-latest launches the runner\'s gh.exe instead (no GH_TOKEN), so every land case fails (windows-scoped-shard, run 41720760327); land is a controller command run on Linux and macOS' },
   { file: 'test/ship-queue-land.test.ts', reason: 'its gh shim is an extensionless #!/usr/bin/env node script on a colon-joined PATH, which windows-latest cannot launch, so land reaches the real gh (no GH_TOKEN) and every case fails (windows-free-shard 6, run 40824965988); land is a controller command run on Linux and macOS' },
   // Like test/paid-rerun.test.ts (excluded by pattern), it replays a gate capture through the paid lane's --report and --rerun-plan CLI.
@@ -189,6 +193,14 @@ export const KNOWN_WINDOWS_INCOMPATIBLE: Array<{ file: string; reason: string }>
   {
     file: 'test/skill-census.test.ts',
     reason: 'census walk throws at module load on Windows (skill-census.ts:63) — the skills-tree symlink layout needs Developer Mode that CI runners lack',
+  },
+  {
+    file: 'browse/test/run-code-cdp-proxy.test.ts',
+    reason: '$B run-code worker execution over scoped CDP is unsupported on Windows in v1 (RUN_CODE_WINDOWS_UNSUPPORTED); browse/test/run-code-cli.test.ts verifies the win32 refusal and CLI/transport contracts on Windows',
+  },
+  {
+    file: 'browse/test/run-code.test.ts',
+    reason: '$B run-code worker execution is unsupported on Windows in v1 (RUN_CODE_WINDOWS_UNSUPPORTED); browse/test/run-code-cli.test.ts covers the win32 refusal and CLI/transport contracts on Windows while macOS + Linux cover full headless run-code',
   },
   {
     file: 'browse/test/browser-manager-unit.test.ts',
@@ -527,6 +539,10 @@ export const KNOWN_WINDOWS_INCOMPATIBLE: Array<{ file: string; reason: string }>
     reason: 'split from test/review-pass.test.ts, which Windows never ran (its POSIX mode-bit check): runs bin/gstack-review-dispatch (a shebang) and bash git fixtures through test/helpers/review-pass-harness.ts',
   },
   {
+    file: 'test/review-log-pass-scoped-ledger-ids.test.ts',
+    reason: 'drives bin/gstack-review-log, gstack-review-read, gstack-review-scope, gstack-approvals and gstack-ship-receipt (shebangs) through test/helpers/ship-bin-fixture.ts like test/ship-receipt-carry-absorbed.test.ts; windows-latest fails every case at the first bin spawn',
+  },
+  {
     file: 'test/review-pass-write-tool.test.ts',
     reason: 'runs bin/gstack-review-dispatch (a shebang) and bash git fixtures through test/helpers/review-pass-harness.ts, like the other review-pass files',
   },
@@ -595,6 +611,10 @@ export const KNOWN_WINDOWS_SAFE: Array<{ file: string; reason: string }> = [
   {
     file: 'test/ci-audit-runtime.test.ts',
     reason: 'exercises runtime CI-00..CI-09 checks, billing CSV reconciliation, and local Bun.serve smoke tests via Bun argv with os.tmpdir fixtures only',
+  },
+  {
+    file: 'test/ci-audit-speed.test.ts',
+    reason: 'exercises deterministic CI-10..CI-14 static/runtime speed checks, measured critical-path ranking, and git shallow-fetch controls in-process with os.tmpdir fixtures only',
   },
   {
     file: 'test/qa-evidence-selection.test.ts',
@@ -693,6 +713,14 @@ export const KNOWN_WINDOWS_SAFE: Array<{ file: string; reason: string }> = [
   {
     file: 'test/failure-excerpt.test.ts',
     reason: 'bin/ hit is the copied zero-node_modules installed bin/gstack-checks fixture invoked through lib/script-invocation.ts (runScriptSync) with os.tmpdir state only',
+  },
+  {
+    file: 'test/codex-windows-hook-launch.test.ts',
+    reason: 'runs bin/gstack-settings-hook and setup Codex hook launcher through lib/script-invocation.ts (runBashSync) and executes generated commandWindows in native Windows PowerShell',
+  },
+  {
+    file: 'test/codex-persistent.test.ts',
+    reason: 'invokes bin/gstack-codex-persistent-check.ts and bin/gstack-config through lib/script-invocation.ts (runScriptSync) with os.tmpdir state only and guards POSIX symlink/mode assertions on win32',
   },
 ];
 

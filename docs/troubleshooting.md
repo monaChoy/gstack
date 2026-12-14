@@ -1504,6 +1504,146 @@ the same tab, then repeat the touch command.
 
 **Fixed in.** The first release after v1.92.61.0 (#3058).
 
+<a id="browse-run-code-no-script"></a>
+### ``RUN_CODE_NO_SCRIPT``
+
+**Meaning.** `$B run-code` was called with no inline script, `--file`, or `-` stdin input (or stdin was empty / a TTY). Bare `$B run-code` never reads stdin implicitly so non-TTY pipes do not hang.
+
+**Fix.** Pass inline JavaScript (`$B run-code 'return page.title()'`), pipe stdin explicitly with `$B run-code -`, or pass `--file <path>`.
+
+<a id="browse-run-code-usage"></a>
+### ``RUN_CODE_USAGE``
+
+**Meaning.** An unsupported flag, out-of-range `--timeout` (must be `1000`–`120000` ms), unsafe `--out` path, or unreadable `--file` was passed to `$B run-code`.
+
+**Fix.** Pass valid flags (`--timeout 30000`, `--out /tmp/qa`, `--json`) and exactly one script input.
+
+<a id="browse-run-code-nested"></a>
+### ``RUN_CODE_NESTED``
+
+**Meaning.** `run-code` cannot be nested inside `chain`, `tab-each`, or `POST /batch` so exit codes and retry-safety semantics cannot be masked.
+
+**Fix.** Invoke `$B run-code` directly outside `chain`, `tab-each`, or `/batch`.
+
+<a id="browse-run-code-syntax"></a>
+### ``RUN_CODE_SYNTAX``
+
+**Meaning.** The script failed JavaScript compilation before execution started (`safe_to_retry: true`).
+
+**Fix.** Fix the syntax error at the reported `script:LINE:COL` and re-run.
+
+<a id="browse-run-code-script-error"></a>
+### ``RUN_CODE_SCRIPT_ERROR``
+
+**Meaning.** The script threw a runtime or Playwright locator exception after execution started (`safe_to_retry: false`).
+
+**Fix.** Inspect the overlay and visible-control diagnostics, check actual tab state with `$B snapshot -i --tab-id <N>` / `$B url --tab-id <N>`, and refine your Playwright locator before retrying.
+
+<a id="browse-run-code-timeout"></a>
+### ``RUN_CODE_TIMEOUT``
+
+**Meaning.** The run exceeded its daemon-owned wall-clock deadline (default 30s, max 120s), so the worker was fenced and terminated (`safe_to_retry: false`).
+
+**Fix.** Inspect actual tab state with `$B snapshot -i --tab-id <N>`, split the flow into shorter steps, or raise `--timeout` up to `120000` ms.
+
+<a id="browse-run-code-memory"></a>
+### ``RUN_CODE_MEMORY``
+
+**Meaning.** The worker process exceeded the fixed 512 MB RSS ceiling and was killed (`safe_to_retry: false`).
+
+**Fix.** Reduce in-memory buffers inside the script or write large payloads via `saveArtifact`.
+
+<a id="browse-run-code-busy"></a>
+### ``RUN_CODE_BUSY``
+
+**Meaning.** All 4 concurrent `run-code` worker slots are currently occupied (`safe_to_retry: true`, `Retry-After: 2`).
+
+**Fix.** Wait 2 seconds and retry up to 3 times, or fall back to discrete `$B` verbs.
+
+<a id="browse-run-code-tab-busy"></a>
+### ``RUN_CODE_TAB_BUSY``
+
+**Meaning.** The target tab already holds an active `run-code` lease (`safe_to_retry: true`, `Retry-After: 2`).
+
+**Fix.** Wait 2 seconds for the in-flight run to finish or target another tab with `--tab-id <N>`.
+
+<a id="browse-run-code-tab-not-found"></a>
+### ``RUN_CODE_TAB_NOT_FOUND``
+
+**Meaning.** The explicit `--tab-id` does not exist; `run-code` refuses instead of silently falling back to another tab.
+
+**Fix.** Run `$B tabs` to list open tabs and pass an existing `--tab-id <N>`.
+
+<a id="browse-run-code-tab-closed"></a>
+### ``RUN_CODE_TAB_CLOSED``
+
+**Meaning.** The target tab was closed while `run-code` was executing (`safe_to_retry: false`).
+
+**Fix.** Open a new tab with `$B newtab <url>` and verify whether side effects occurred before retrying.
+
+<a id="browse-run-code-tab-quarantined"></a>
+### ``RUN_CODE_TAB_QUARANTINED``
+
+**Meaning.** The tab failed its post-termination responsiveness check and was quarantined to protect subsequent commands.
+
+**Fix.** Close and recreate the tab with `$B closetab <N> && $B newtab <url>`.
+
+<a id="browse-run-code-denied"></a>
+### ``RUN_CODE_DENIED``
+
+**Meaning.** `$B run-code` is restricted in v1 to local root headless sessions on authorized origins (denied over `--tunnel`, paired tokens, `$B skill run` tokens, watch mode, or disallowed cookie-import origins).
+
+**Fix.** Use discrete `$B` verbs (`$B snapshot -i`) for scoped/tunnel callers, or run from an authorized local root headless session.
+
+<a id="browse-run-code-headed-unsupported"></a>
+### ``RUN_CODE_HEADED_UNSUPPORTED``
+
+**Meaning.** `$B run-code` is disabled on headed user browser profiles in v1.
+
+**Fix.** Use discrete `$B` verbs in headed mode or run against a headless local daemon.
+
+<a id="browse-run-code-windows-unsupported"></a>
+### ``RUN_CODE_WINDOWS_UNSUPPORTED``
+
+**Meaning.** `$B run-code` worker execution is not supported on Windows in v1 (minimal support tier).
+
+**Fix.** Use discrete `$B` verbs (`$B goto`, `$B snapshot -i`, `$B click`, `$B fill`) on Windows.
+
+<a id="browse-run-code-content-blocked"></a>
+### ``RUN_CODE_CONTENT_BLOCKED``
+
+**Meaning.** Content security filters blocked the serialized output after the script already ran (`safe_to_retry: false`).
+
+**Fix.** Verify actual tab state with `$B snapshot -i --tab-id <N>` / `$B url --tab-id <N>` and do not blindly replay mutations.
+
+<a id="browse-run-code-artifact-limit"></a>
+### ``RUN_CODE_ARTIFACT_LIMIT``
+
+**Meaning.** Saved artifacts or bridged downloads exceeded the 20-file / 50 MB ceiling or failed while copying to `--out`.
+
+**Fix.** Reconcile the confirmed saved paths listed in the error and keep artifacts within 20 files and 50 MB per run.
+
+<a id="browse-run-code-worker-failed"></a>
+### ``RUN_CODE_WORKER_FAILED``
+
+**Meaning.** The worker process failed to spawn, failed to attach over scoped CDP, or crashed unexpectedly. A sanitized trace is written under `$GSTACK_STATE_ROOT/browse/run-code/`.
+
+**Fix.** Inspect the printed trace file, check `$B status`, and verify Bun/Playwright setup with `./setup`.
+
+<a id="browse-run-code-ipc-backpressure"></a>
+### ``RUN_CODE_IPC_BACKPRESSURE``
+
+**Meaning.** Worker IPC exceeded the 16 MB inbound frame or 32 MB outbound queue limit and the worker was killed (`safe_to_retry: false`).
+
+**Fix.** Verify tab state, reduce high-frequency DOM/network output, and split the flow.
+
+<a id="browse-run-code-outcome-unknown"></a>
+### ``RUN_CODE_OUTCOME_UNKNOWN``
+
+**Meaning.** The CLI lost its transport reply after dispatching `run-code` (socket close, `fetch failed`, timeout, or post-send 401), so the request was NOT replayed (`safe_to_retry: false`). A local trace is saved under `$GSTACK_STATE_ROOT/browse/run-code/`.
+
+**Fix.** Verify actual state with `$B snapshot -i --tab-id <N>` / `$B url --tab-id <N>`, inspect the trace file, and retry at most once only after proving no effect.
+
 ---
 
 ## Windows
@@ -1934,7 +2074,12 @@ the readiness dashboard and the PR body, and never count it as a pass.
   from the reviewer's last line, exactly `VERDICT: CLEAN` or
   `VERDICT: FINDINGS`, alone on the reply's last non-empty line and outside a
   code fence (bold, inline code or a list marker around the whole line is
-  fine). Every outside-review prompt asks for it. Prose is never evidence for
+  fine). A closing `VERDICT: NOT_REVIEWED` line (case-insensitive) always marks
+  the run [`unavailable`](#outside-review-not-reviewed) regardless of the
+  explanation language. Every outside-review prompt asks for the closing verdict
+  line, and `gstack-outside-voice` appends an `OUTPUT CONTRACT` including
+  `VERDICT: NOT_REVIEWED` on `review` and `structured` runs for `codex-cli`
+  and `api`. Prose is never evidence for
   `clean`: a reply without that line is
   [`unverified`](#outside-review-missing-verdict) however plainly it says it
   found nothing ("No issues found in the diff."), because each prose rule
@@ -2073,6 +2218,23 @@ network.
 
 **Expected result.** `OUTSIDE_STATUS: completed`.
 
+<a id="outside-review-not-reviewed"></a>
+### `... outside review unavailable: the reviewer reported that it could not complete the review (VERDICT: NOT_REVIEWED)`
+
+**Meaning.** The reviewer ended with `VERDICT: NOT_REVIEWED` because it could
+not inspect the diff or complete the review. gstack treats this token as
+`unavailable` regardless of the language of the explanation above it, never as
+`clean` or `findings`.
+
+**What is kept.** The full explanation is shown above; it is not counted as
+review coverage.
+
+**Fix.** Read the reviewer explanation above, repair the environment or input it
+names, then re-run the review.
+
+**Expected result.** `OUTSIDE_STATUS: completed` with `VERDICT: CLEAN` or
+`VERDICT: FINDINGS`.
+
 <a id="outside-review-cyber-policy"></a>
 ### `... outside review unavailable: OpenAI declined the review under its cyber-security policy (cyber_policy) (...)`
 
@@ -2099,6 +2261,28 @@ native review still runs and the PR body lists the gap as missing coverage,
 never as a pass.
 
 **Expected result.** `OUTSIDE_RECORD: ... "outside_status":"completed","outside_note":"second-family read by ..."`.
+
+<a id="outside-review-pre-dispatch-incompatible"></a>
+### `... blocked: the rendered review brief was blocked before dispatch as incompatible with host or policy requirements (...)`
+
+**Meaning.** A rendered review brief was determined before dispatch (`sent` was
+never recorded) to be incompatible with host or policy requirements
+(`kind=pre_dispatch_incompatible`). This is distinct from a post-dispatch
+provider refusal returned after `sent` (`kind=returned_refusal`, such as
+`cyber_policy_refused` or `review_refused`). In both cases mandatory review
+stays incomplete (`review_complete=false`), `gstack-review-dispatch verify`
+fails closed (`VERIFY: dirty`), and `gstack-ship-receipt write` refuses to
+stamp a receipt whenever the checkout run record or `--ledger` carries an
+unresolved blocked review.
+
+**Fix.** Do not edit the rendered brief, retry the refused operation, reroute
+to another model, or stamp a substitute receipt. Record the failure cleanly
+with `gstack-review-dispatch incompatible --ledger <ledger> --role <role> --pass <p> --reason "<detail>"`,
+then record the local blocked stop with `gstack-ship-receipt stop --run <run> --ledger <ledger>`
+and `gstack-ship-receipt result`, and escalate to the lane owner to update the
+prompt template or diff scope before starting a fresh review pass.
+
+**Expected result.** `REVIEW_BLOCKED: kind=pre_dispatch_incompatible ... review_complete=false next_action=escalate_to_owner_for_brief_or_scope_repair` and `GSTACK_RESULT: skill=ship status=blocked ...`, with no ship receipt written while the blocked run record or ledger remains unresolved.
 
 <a id="outside-review-truncated"></a>
 ### `... outside review unavailable: the reviewer hit its output token limit and the response is cut off (...)`
@@ -2134,8 +2318,8 @@ before re-running it.
 <a id="outside-review-missing-verdict"></a>
 ### `... outside review: ran, verdict unverified (the review does not end with the required VERDICT line)`
 
-**Meaning.** The reviewer finished, but its last line is not exactly
-`VERDICT: CLEAN` or `VERDICT: FINDINGS`. gstack reads a pass only from that
+**Meaning.** The reviewer finished, but its last line is not
+`VERDICT: CLEAN`, `VERDICT: FINDINGS`, or `VERDICT: NOT_REVIEWED`. gstack reads a pass only from that
 line, never from prose such as "No issues found", so the review is
 `unverified` ([how the verdict is read](#outside-review-verdict)). Replies
 from skills rendered before the line existed land here too.
@@ -2317,6 +2501,24 @@ or export the variable your provider's `env_key` names.
 
 **Expected result.** `CODEX_MODE: ready`.
 
+<a id="codex-mode-offline"></a>
+### `CODEX_MODE: offline`
+
+**Meaning.** `GSTACK_OFFLINE` is set to an active value (anything other than
+empty, `0`, `false`, `off`, or `no`, such as `GSTACK_OFFLINE=1`). Both
+`gstack-codex-probe preflight` and skill preflight blocks skip Codex CLI,
+authentication, sandbox, and model checks without logging `codex_auth_failed`.
+Explicit opt-out (`GSTACK_NO_VOICE=1`, `CODEX_MODE=disabled`, or
+`codex_reviews=disabled`) and running inside the same harness (`under_codex` /
+`under_current_harness`) still take precedence. Outside coverage is reported as unavailable, never as a pass;
+workflows with a native fallback use it, and standalone `/review` skips the
+Codex pass cleanly.
+
+**Fix.** To re-enable outside Codex reviews, unset `GSTACK_OFFLINE` (or set
+`GSTACK_OFFLINE=0`) and re-run the review.
+
+**Expected result.** `CODEX_MODE: ready`.
+
 <a id="outside-review-disabled"></a>
 ### `Codex review skipped (codex_reviews disabled)` / `CODEX_MODE: disabled`
 
@@ -2446,12 +2648,14 @@ contains no parsable version. /gstack-ship stops instead of inventing `0.0.0.0`.
 <a id="review-base-stale"></a>
 ### `BASE_REFRESH: stale <rev>` / `Base coverage: stale at <rev>`
 
-**Meaning.** /review could not fetch the base branch (offline, no credentials,
-or a read-only `.git` such as Codex's sandbox), so it reviewed against your
-local `origin/<base>` at `<rev>`.
+**Meaning.** /review did not refresh the base branch, so it reviewed against your
+local `origin/<base>` (or local `<base>` when that ref is missing) at `<rev>`. It
+skips the fetch when `GSTACK_OFFLINE=1` is set or no `origin` remote is configured,
+and reports stale when the fetch fails (offline, no credentials, or a read-only
+`.git` such as Codex's sandbox).
 
-**Fix.** Run `git fetch origin <base>` outside the sandbox and rerun /review if
-the base has moved.
+**Fix.** Unset `GSTACK_OFFLINE`, add an `origin` remote if needed, or run
+`git fetch origin <base>` outside the sandbox, and rerun /review if the base has moved.
 
 <a id="review-content-changed"></a>
 ### `review_freshness: STALE content changed during review: the tree moved from <start> to <end> while <skill> ran ...` / **Review records missing or mismatched**
@@ -2664,6 +2868,15 @@ file in `${TMPDIR:-/tmp}`. A sandbox that blocks it used to drop the entry silen
 
 **Fix.** `export TMPDIR=<a writable directory>` and log again.
 
+<a id="learnings-append-failed"></a>
+### `gstack-learnings-log: could not append to <file> (<reason>), so the learning was not recorded.`
+
+**Meaning.** The entry passed validation, but appending it to the project's
+`learnings.jsonl` failed (the reason in parentheses is the underlying error, such
+as a permission or disk-space error). It exits 1 and writes nothing for this entry.
+
+**Fix.** Make `<file>` and its directory writable (or free disk space), then log again.
+
 <a id="plan-tune-not-calibrated"></a>
 ### `CALIBRATION: not calibrated: no recorded signals`
 
@@ -2747,8 +2960,10 @@ unaffected; only the sync holds files.
 <a id="skill-start-former-bucket"></a>
 ### `gstack: earlier data for this project is in projects/<slug> (a worktree's old bucket). Merge it: ...`
 
-**Meaning.** Linked worktrees now share the main checkout's project identity.
-Learnings and checkpoints a worktree wrote under its own old bucket still exist.
+**Meaning.** Earlier learnings, decisions, or checkpoints exist in a previous bucket
+that is no longer this checkout's active bucket — for example, a linked worktree's
+old bucket, the bucket used before a checkout's remote URL changed, or an unowned
+legacy bucket left aside during fresh-machine isolation.
 
 **Fix.** Merge them (logs are de-duplicated, conflicts listed, nothing overwritten):
 
@@ -3150,6 +3365,19 @@ exact tokens it finds in these positions:
   id with more text after it in the same value, and any line with a phone word
   (`phone`, `tel`, `mobile`, `cell`, `contact`, `call`, …) within 80
   characters of the id still report (#4861);
+- a digits-only GitHub comment, review, or timeline-event id at the end of a
+  `github.com` URL fragment (`https://github.com/<owner>/<repo>/issues/<n>#issuecomment-<id>`,
+  `/pull/<n>#pullrequestreview-<id>`, `/commit/<sha>#commitcomment-<id>`,
+  `/discussions/<n>#discussioncomment-<id>`, `#event-<id>`, `#issue-<id>`,
+  `#ref-issue-<id>`, `#ref-pullrequest-<id>`), or wherever a GitHub comment
+  anchor in `OWNER_REF` shape appears (such as `gstack-approvals rule
+  --owner-ref`: `<CODE>:issuecomment-<id>`, `<CODE>:pullrequestreview-<id>`,
+  `<CODE>:commitcomment-<id>`, `<CODE>:discussioncomment-<id>`). The scanner
+  itself exempts both
+  (`isGithubCommentIdentifier` in `lib/redact-patterns.ts`). Any `+`,
+  separator, trailing continuation (`#issuecomment-1234567890-14155552671`),
+  bare fragment outside a `github.com` URL, non-GitHub host, or phone number
+  elsewhere on the same line still reports (#5233);
 - every 11-digit id chained after an allowlisted one through `, `, ` and `,
   ` & `, ` or ` or ` / `, optionally with a `(#1234)` between
   (`screen 40269992077 (#3434) and 40275443393 (#3453)`);
@@ -3884,11 +4112,11 @@ These codes come from `bin/gstack-ci-audit` (`lib/ci-audit/*`). See [docs/ci-aud
 
 <a id="ci-audit-gh-missing"></a>
 ### `CI_AUDIT_GH_MISSING`
-**Meaning.** Neither `gh` nor `GH_TOKEN` is available for GitHub API requests (exit 3). **Fix.** Install `gh` and authenticate with `gh auth login`, or export `GH_TOKEN`.
+**Meaning.** Neither `gh`, `GH_TOKEN`, nor `GITHUB_TOKEN` is available for GitHub API requests in `run` or `speed` (exit 3). **Fix.** Install `gh` and authenticate with `gh auth login`, or export `GH_TOKEN` / `GITHUB_TOKEN`.
 
 <a id="ci-audit-gh-unauthenticated"></a>
 ### `CI_AUDIT_GH_UNAUTHENTICATED`
-**Meaning.** GitHub API credentials are missing or rejected (exit 3). **Fix.** Run `gh auth login` or `export GH_TOKEN=...` with read-only `actions` and `contents` access.
+**Meaning.** GitHub API credentials are missing or rejected (exit 3). **Fix.** Run `gh auth login` or export `GH_TOKEN` / `GITHUB_TOKEN` with read-only `actions: read` and `contents: read` access.
 
 <a id="ci-audit-repo-not-found"></a>
 ### `CI_AUDIT_REPO_NOT_FOUND`
@@ -3896,7 +4124,7 @@ These codes come from `bin/gstack-ci-audit` (`lib/ci-audit/*`). See [docs/ci-aud
 
 <a id="ci-audit-rate-limit-low"></a>
 ### `CI_AUDIT_RATE_LIMIT_LOW`
-**Meaning.** Remaining GitHub API quota is below the calls planned for this audit (exit 3). **Fix.** Wait for rate-limit reset, shorten the date window, or reduce `--max-job-calls`.
+**Meaning.** Remaining GitHub API quota is below the uncached calls planned for this audit (exit 3). **Fix.** Wait for the reset timestamp and retry once (cached v2 job pages are reused automatically), or narrow scope with `--days`, `--runs 50`, or `--workflow <path>` (in CI with `GITHUB_TOKEN` 1,000/hr, prefer `--runs 50 --workflow <path>`).
 
 <a id="ci-audit-gh-api-error"></a>
 ### `CI_AUDIT_GH_API_ERROR`
@@ -3943,6 +4171,13 @@ These codes come from `bin/gstack-ci-audit` (`lib/ci-audit/*`). See [docs/ci-aud
 **Meaning.** A strongly connected dependency cycle exceeds cap_source_lines and cannot be packed into one slice. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
 **Fix.** Break the dependency cycle at the suggested cycle_break edge with a thin interface slice first, then rerun plan.
+
+<a id="port-slice-verify-failed"></a>
+### `PORT_SLICE_VERIFY_FAILED` (exit 1)
+
+**Meaning.** Plan --verify could not find an order in which every slice passes verify_cmd and smoke_cmd under the source-line cap. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
+
+**Fix.** Read the listed items and diagnostics, then split the named file further or add a plan_hints entry (co_land or land_after) and rerun plan --verify; the cap is never raised.
 
 <a id="port-status-warn"></a>
 ### `PORT_STATUS_WARN` (exit 1)
@@ -4007,6 +4242,41 @@ These codes come from `bin/gstack-ci-audit` (`lib/ci-audit/*`). See [docs/ci-aud
 
 **Fix.** Restore the baseline counts or port the call so the capability gap only ratchets down.
 
+<a id="port-base-stale"></a>
+### `PORT_BASE_STALE` (exit 1)
+
+**Meaning.** The candidate or `--onto` commit is behind the live base branch beyond `limits.max_base_behind`. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 1.)
+
+**Fix.** Fetch and merge or rebase onto the latest base commit (`behind=0`), then rerun gstack-port.
+
+<a id="port-slice-blob-revert"></a>
+### `PORT_SLICE_BLOB_REVERT` (exit 1)
+
+**Meaning.** A slice reverts a modified file to a superseded base blob, overwrites concurrent base edits from an unsynced trunk, or deletes a file changed on base. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
+
+**Fix.** Recut the slice with `gstack-port cut` (3-way merge) against live base, or for an intentional revert add a `Port-Revert-Reason` trailer (and maintainer approval label in CI).
+
+<a id="port-slice-unexplained-delete"></a>
+### `PORT_SLICE_UNEXPLAINED_DELETE` (exit 1)
+
+**Meaning.** A slice deletes, renames out of coverage, or replaces with a symlink a test or guard file without an exact-path `Port-Delete-Reason` commit trailer (or deletes an unlisted plan path). (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
+
+**Fix.** Restore the deleted test or guard file, or explain the exact repo-relative path in a `Port-Delete-Reason: <path> -- <reason>` commit trailer.
+
+<a id="port-cut-conflict"></a>
+### `PORT_CUT_CONFLICT` (exit 1)
+
+**Meaning.** Tree-level 3-way integration of the slice onto live base produced merge conflicts. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
+
+**Fix.** Sync trunk with live base via `gstack-port sync`, refresh the plan if needed, and rerun `gstack-port cut`.
+
+<a id="port-cut-predecessor-unlanded"></a>
+### `PORT_CUT_PREDECESSOR_UNLANDED` (exit 1)
+
+**Meaning.** One or more prerequisite slices or earlier `file_parts` have not landed on the target base yet. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 0.)
+
+**Fix.** Land the listed predecessor slice(s) onto base first, or pass `--onto <predecessor-branch>` for a stacked local cut.
+
 <a id="port-gap-baseline-stale"></a>
 ### `PORT_GAP_BASELINE_STALE` (exit 1)
 
@@ -4026,7 +4296,7 @@ These codes come from `bin/gstack-ci-audit` (`lib/ci-audit/*`). See [docs/ci-aud
 
 **Meaning.** This gstack-port subcommand is not shipped in this release yet. (Side effects: `none`, recovery: `rerun_upgrade`, max retries: 0.)
 
-**Fix.** Use the available PR 1 commands (init-config, schema, plan, check-slice, status, sync, audit) or run /gstack-upgrade once available.
+**Fix.** Run gstack-port --help for the commands this release ships, or run /gstack-upgrade.
 
 <a id="port-config-invalid"></a>
 ### `PORT_CONFIG_INVALID` (exit 2)
@@ -4154,6 +4424,13 @@ These codes come from `bin/gstack-ci-audit` (`lib/ci-audit/*`). See [docs/ci-aud
 
 **Fix.** Make the baseline parity suite pass on the reported arm and file before running gstack-port audit.
 
+<a id="port-base-fetch-failed"></a>
+### `PORT_BASE_FETCH_FAILED` (exit 3)
+
+**Meaning.** Failed to fetch the configured remote base branch before evaluating or cutting a slice. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 1.)
+
+**Fix.** Verify remote connectivity and branch name, then rerun gstack-port (or pass `--no-fetch` locally when offline).
+
 <a id="port-parity-harness-failed"></a>
 ### `PORT_PARITY_HARNESS_FAILED` (exit 3)
 
@@ -4199,9 +4476,9 @@ Fix: commit and push that checkout's work, or move the checkout out of `<folder>
 
 ### `gstack-uninstall: refusing to delete <folder>: it holds <path>, which this uninstall keeps`
 
-`<folder>` is a gstack install the uninstall would delete, and `<path>` is state this run promised to keep: with `--keep-state`, `~/.gstack`, your state root, or the current repo's `.gstack/` or `.gstack-worktrees/`; without it, a state root selected by `GSTACK_HOME` or a similar variable. The usual cause is running `gstack-uninstall --keep-state` from inside the gstack checkout itself.
+`<folder>` is a folder the uninstall would delete (a gstack install, or the current repo's `.gstack/` or `.gstack-worktrees/`), and `<path>` is state this run promised to keep: with `--keep-state`, `~/.gstack`, your state root, or the current repo's `.gstack/` or `.gstack-worktrees/`; without it, a state root selected by `GSTACK_STATE_ROOT`, `GSTACK_HOME`, `GSTACK_STATE_DIR` or `CLAUDE_PLUGIN_DATA`, in which case the line ends with `(selected by <VAR>)`. The usual causes are running `gstack-uninstall --keep-state` from inside the gstack checkout itself, or a state root relocated inside the repo's `.gstack/` or `.gstack-worktrees/`.
 
-Fix: run `gstack-uninstall` from outside `<folder>` (for example `cd ~ && ~/.claude/skills/gstack/bin/gstack-uninstall --keep-state`), or move `<path>` out of `<folder>` first. [docs/uninstall.md](uninstall.md#option-1-run-the-uninstall-script)
+Fix: re-run with `--keep-state`, run `gstack-uninstall` from outside `<folder>` (for example `cd ~ && ~/.claude/skills/gstack/bin/gstack-uninstall --keep-state`), or move `<path>` out of `<folder>` first. [docs/uninstall.md](uninstall.md#option-1-run-the-uninstall-script)
 
 ---
 
@@ -4278,7 +4555,7 @@ matching section in the crew guide.
 
 <a id="pregate-remote-uncleared"></a>[`pregate-remote-uncleared`](../crew/docs/troubleshooting.md#pregate-remote-uncleared) · <a id="pregate-secrets"></a>[`pregate-secrets`](../crew/docs/troubleshooting.md#pregate-secrets) · <a id="pregate-stale"></a>[`pregate-stale`](../crew/docs/troubleshooting.md#pregate-stale) · <a id="pregate-stalled"></a>[`pregate-stalled`](../crew/docs/troubleshooting.md#pregate-stalled) · <a id="pregate-strays"></a>[`pregate-strays`](../crew/docs/troubleshooting.md#pregate-strays) · <a id="pregate-time-limit-hit"></a>[`pregate-time-limit-hit`](../crew/docs/troubleshooting.md#pregate-time-limit-hit)
 
-<a id="pregate-timing-assertion"></a>[`pregate-timing-assertion`](../crew/docs/troubleshooting.md#pregate-timing-assertion) · <a id="prereg-diagnostic-untested"></a>[`prereg-diagnostic-untested`](../crew/docs/troubleshooting.md#prereg-diagnostic-untested) · <a id="prereg-incomplete"></a>[`prereg-incomplete`](../crew/docs/troubleshooting.md#prereg-incomplete) · <a id="prereg-no-gstack-arm"></a>[`prereg-no-gstack-arm`](../crew/docs/troubleshooting.md#prereg-no-gstack-arm) · <a id="preregistration-not-ancestor"></a>[`preregistration-not-ancestor`](../crew/docs/troubleshooting.md#preregistration-not-ancestor) · <a id="push-git-failed"></a>[`push-git-failed`](../crew/docs/troubleshooting.md#push-git-failed)
+<a id="pregate-diff-guard"></a>[`pregate-diff-guard`](../crew/docs/troubleshooting.md#pregate-diff-guard) · <a id="pregate-timing-assertion"></a>[`pregate-timing-assertion`](../crew/docs/troubleshooting.md#pregate-timing-assertion) · <a id="prereg-diagnostic-untested"></a>[`prereg-diagnostic-untested`](../crew/docs/troubleshooting.md#prereg-diagnostic-untested) · <a id="prereg-incomplete"></a>[`prereg-incomplete`](../crew/docs/troubleshooting.md#prereg-incomplete) · <a id="prereg-no-gstack-arm"></a>[`prereg-no-gstack-arm`](../crew/docs/troubleshooting.md#prereg-no-gstack-arm) · <a id="preregistration-not-ancestor"></a>[`preregistration-not-ancestor`](../crew/docs/troubleshooting.md#preregistration-not-ancestor) · <a id="push-git-failed"></a>[`push-git-failed`](../crew/docs/troubleshooting.md#push-git-failed)
 
 <a id="push-refused"></a>[`push-refused`](../crew/docs/troubleshooting.md#push-refused) · <a id="push-rejected"></a>[`push-rejected`](../crew/docs/troubleshooting.md#push-rejected) · <a id="queue-base-red-no-train"></a>[`queue-base-red-no-train`](../crew/docs/troubleshooting.md#queue-base-red-no-train) · <a id="queue-base-unfetched"></a>[`queue-base-unfetched`](../crew/docs/troubleshooting.md#queue-base-unfetched) · <a id="queue-gate-disposition"></a>[`queue-gate-disposition`](../crew/docs/troubleshooting.md#queue-gate-disposition) · <a id="queue-gate-missing"></a>[`queue-gate-missing`](../crew/docs/troubleshooting.md#queue-gate-missing)
 
@@ -4328,5 +4605,9 @@ matching section in the crew guide.
 
 <a id="ubi-sink-invalid"></a>[`ubi-sink-invalid`](../crew/docs/troubleshooting.md#ubi-sink-invalid) · <a id="vendored-absent-local"></a>[`vendored-absent-local`](../crew/docs/troubleshooting.md#vendored-absent-local) · <a id="vendored-absent-upstream"></a>[`vendored-absent-upstream`](../crew/docs/troubleshooting.md#vendored-absent-upstream) · <a id="vendored-fetch-failed"></a>[`vendored-fetch-failed`](../crew/docs/troubleshooting.md#vendored-fetch-failed) · <a id="vendored-manifest-invalid"></a>[`vendored-manifest-invalid`](../crew/docs/troubleshooting.md#vendored-manifest-invalid) · <a id="vendored-mismatch"></a>[`vendored-mismatch`](../crew/docs/troubleshooting.md#vendored-mismatch)
 
+<a id="built-absent-inputs"></a>[`built-absent-inputs`](../crew/docs/troubleshooting.md#built-absent-inputs) · <a id="built-absent-local"></a>[`built-absent-local`](../crew/docs/troubleshooting.md#built-absent-local) · <a id="built-absent-rebuilt"></a>[`built-absent-rebuilt`](../crew/docs/troubleshooting.md#built-absent-rebuilt) · <a id="built-failed"></a>[`built-failed`](../crew/docs/troubleshooting.md#built-failed) · <a id="built-mismatch"></a>[`built-mismatch`](../crew/docs/troubleshooting.md#built-mismatch) · <a id="built-mode"></a>[`built-mode`](../crew/docs/troubleshooting.md#built-mode) · <a id="built-not-cached"></a>[`built-not-cached`](../crew/docs/troubleshooting.md#built-not-cached)
+
 <a id="vendored-mode"></a>[`vendored-mode`](../crew/docs/troubleshooting.md#vendored-mode) · <a id="vendored-not-allowlisted"></a>[`vendored-not-allowlisted`](../crew/docs/troubleshooting.md#vendored-not-allowlisted) · <a id="vendored-unreachable"></a>[`vendored-unreachable`](../crew/docs/troubleshooting.md#vendored-unreachable) · <a id="wtree-unavailable"></a>[`wtree-unavailable`](../crew/docs/troubleshooting.md#wtree-unavailable)
+
+<a id="receipt-review-incomplete"></a>[`receipt-review-incomplete`](../crew/docs/troubleshooting.md#receipt-review-incomplete) · <a id="stage-resume-stale-tree"></a>[`stage-resume-stale-tree`](../crew/docs/troubleshooting.md#stage-resume-stale-tree)
 <!-- gstack:moved-crew-anchors:end -->

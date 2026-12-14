@@ -454,7 +454,11 @@ for the full design + decision trail.
    alive is busy, not dead. The CLI gives `/health` a bounded ~8s to recover,
    then reports busy with a nonzero exit — it never kills an alive pid.
    Only an explicit `--force-restart` replaces a live-but-unresponsive
-   daemon (tabs, cookies, and logins are lost). `browse stop` against a
+   daemon (tabs, cookies, and logins are lost). When a reply is lost after
+   the command may already have reached the daemon (connection reset rather
+   than refused), the CLI replays it only for an allowlist of read-only
+   commands; anything else fails with "outcome unknown" and is never
+   replayed, even with `--force-restart`. `browse stop` against a
    daemon that already died is success: the desired end state holds, so it
    cleans the stale state file instead of booting a daemon just to stop it —
    and attempts to reap a surviving headless Chromium child when the state
@@ -472,7 +476,7 @@ cookie stores; headed sessions still share the default Chromium profile.
 Headless startup, stop, disconnect, and shutdown leave that profile's locks
 and their holder alone. Headed launches retain stale-lock cleanup, and
 headed-versus-headed arbitration is unchanged. State lives at
-`<project>/.gstack/browse.json`.
+`<project>/.gstack/browse.json`. When the project sits inside a cloud-synced folder (iCloud Drive, OneDrive, Dropbox, Google Drive, Box and similar, including symlinks into them), browse instead keeps its state file, logs and Chromium profile in an owner-only local directory under `<gstack state root>/browse-state/<project-key>/` (`~/.gstack` by default) and prints a one-time notice; `BROWSE_STATE_FILE` overrides it.
 
 | Workspace | State file | Port |
 |-----------|-----------|------|
@@ -507,9 +511,9 @@ from `snapshot`, or `@c` refs from `snapshot -C`. Full table:
 | `css <sel> <prop>` | Computed CSS value |
 | `attrs <sel\|@ref>` | Element attributes as JSON |
 | `is <prop> <sel\|@ref>` | State check: visible, hidden, enabled, disabled, checked, editable, focused |
-| `console [--clear\|--errors]` | Captured console messages |
-| `network [--clear]` | Captured network requests |
-| `dialog [--clear]` | Captured dialog messages |
+| `console [--clear\|--errors] [--all-tabs]` | Captured console messages, including uncaught page exceptions and unhandled promise rejections (`[pageerror]`). Active tab only by default; `--all-tabs` reads (or with `--clear`, clears) every tab |
+| `network [--clear] [--all-tabs]` | Captured network requests; failed requests show `FAILED`. Active tab only by default; `--all-tabs` reads (or with `--clear`, clears) every tab |
+| `dialog [--clear] [--all-tabs]` | Captured dialog messages. Active tab only by default; `--all-tabs` reads (or with `--clear`, clears) every tab |
 | `cookies` | All cookies as JSON |
 | `storage` / `storage set <key> <val>` | Read both localStorage + sessionStorage; set localStorage |
 | `perf` | Page load timings |
@@ -608,6 +612,7 @@ Run `$B cookie-import-browser` with no flags to see which browsers were detected
 |---|---|---|
 | `not_installed` | No supported cookie database for that browser or profile; the message lists every path checked and, off-platform, which OS supports the browser | Pick a browser listed as available on this OS, or pass an existing `--profile` |
 | `profile_required` | Several profiles qualify, none has cookies for the domain, or a profile could not be read | Retry with `--profile "<dir>"` as the message suggests, or run `$B cookie-import-browser <browser>` to use the picker |
+| `no_target_page` | A scoped `--domain` import ran while the active tab is not an HTTP(S) page (for example `about:blank`) | Open the target site first (`$B goto https://<host>`), then retry |
 | `native_unsupported_browser` | Internal guard; not expected in normal use | Sign in manually with `$B handoff` |
 
 The picker shows receipt messages verbatim; detailed `not_installed` and `profile_required` explanations appear in CLI output.
@@ -926,7 +931,9 @@ with your tabs and bookmarks stays untouched.
 - **Pair-agent** sessions (the remote agent drives your local browser)
 
 Headed browse keeps one Chromium profile per project, at
-`<project>/.gstack/chromium-profile` (`CHROMIUM_PROFILE` still wins). The first
+`<project>/.gstack/chromium-profile` (`CHROMIUM_PROFILE` still wins; a project
+inside a cloud-synced folder uses `chromium-profile` in its relocated local
+state directory, see [Multi-workspace isolation](#multi-workspace-isolation)). The first
 headed start copies your logins from `~/.gstack/chromium-profile` when no browser
 is using it, and otherwise starts fresh and prints how to import. If a live
 browser already holds the project's profile, browse names it and stops instead
@@ -1463,9 +1470,9 @@ eight eMudhra intermediate CAs by CRLSet on 2026-10-17, the day their key
 compromise was reported, and removed their root, emSign ECC Root CA - G3, from
 the Chrome Root Store. Playwright 1.64.1 (Chromium 156) still trusted that root,
 so gstack's headless browser accepted certificates those intermediates issued.
-gstack now pins Playwright 1.65.0, whose Chromium 158.0.8127.18 no longer
-carries the root, so the headless shell and the full Chromium both refuse those
-certificates. `./setup` downloads that Chromium on an upgraded install. A
+gstack moved to Playwright 1.65.0 (Chromium 158.0.8127.18) and now pins
+Playwright 1.65.2 (Chromium 159.0.8154.6), neither of which carries the root,
+so the headless shell and the full Chromium both refuse those certificates. `./setup` downloads that Chromium on an upgraded install. A
 `GSTACK_CHROMIUM_PATH` build older than 158.0.8115.0, the first Chrome for
 Testing build measured to refuse them, still trusts the root.
 
@@ -1632,7 +1639,14 @@ Deleting the whole `.gstack/` folder instead also deletes your cookies and
 browser skills.
 
 The `console`, `network`, and `dialog` commands read from the in-memory
-buffers (not disk) so capture is real-time even when disk is slow.
+buffers (not disk) so capture is real-time even when disk is slow. Each
+entry records the tab it came from: the commands (and `--clear`) cover the
+active tab by default and end with an `N entries on other tabs; pass
+--all-tabs` line when other tabs have entries. `console` also captures
+uncaught page exceptions and unhandled promise rejections as `[pageerror]`
+errors, and `network` matches each response to its own request, so
+concurrent requests to the same URL stay separate and failed requests show
+`FAILED` instead of staying `pending`.
 
 Dialogs (alert, confirm, prompt) are auto-accepted by default to prevent
 browser lockup. `dialog-accept <text>` controls prompt response text.
@@ -1851,7 +1865,7 @@ the global `~/.gstack/browser-skills/foo/` only inside project-a.
 |----------|---------|-------------|
 | `BROWSE_PORT` | 0 (random 10000–49151) | Fixed port for the HTTP server (debug override) |
 | `BROWSE_IDLE_TIMEOUT` | 1800000 (30 min) | Idle shutdown timeout in ms |
-| `BROWSE_STATE_FILE` | `.gstack/browse.json` | Path to state file. Its parent dir gets owner-only (0700) hardening only when gstack owns it — shared sticky dirs (`/tmp`, `/var/tmp`), foreign-owned dirs, symlinked dirs, and (under root) any world-writable dir are left untouched with a one-time warning (v1.72.0.0+) |
+| `BROWSE_STATE_FILE` | `.gstack/browse.json` (`<gstack state root>/browse-state/<project-key>/browse.json` when the project is in a cloud-synced folder) | Path to state file. Its parent dir gets owner-only (0700) hardening only when gstack owns it — shared sticky dirs (`/tmp`, `/var/tmp`), foreign-owned dirs, symlinked dirs, and (under root) any world-writable dir are left untouched with a one-time warning (v1.72.0.0+) |
 | `BROWSE_SERVER_SCRIPT` | auto-detected | Path to `server.ts` |
 | `BROWSE_CDP_URL` | (none) | Set to `channel:chrome` for real-browser mode |
 | `BROWSE_CDP_PORT` | 0 | CDP port (used internally) |
@@ -1865,6 +1879,7 @@ the global `~/.gstack/browser-skills/foo/` only inside project-a.
 | `BROWSE_MAX_SESSIONS` | 16 | Daemon side: most sessions at once; the least recently used idle one is closed to make room |
 | `CHROMIUM_PROFILE` | unset | Explicit headed Chromium profile directory (used by gbrowser's gbd per-workspace); honored by headed launch and profile-lock cleanup, not used by headless sessions |
 | `GSTACK_DISABLE_GPU` | unset | On macOS, headless Chromium starts with a GPU-taming flag set (it stops runaway GPU-process spin) that also disables WebGL: `getContext('webgl')`/`'webgl2'` return `null`, so WebGL pages (three.js, Mapbox GL, sigma.js) show their fallback. Set `GSTACK_DISABLE_GPU=off` to enable WebGL (`off` is the only recognized value). |
+| `GSTACK_BROWSE_AUDIO` | unset | Headless Chromium launches with `--mute-audio` by default so automated QA and visual checks do not play sound through host speakers. Set `GSTACK_BROWSE_AUDIO=1` (or `true`/`on`) to enable audio playback (read at daemon launch; stop a running daemon to switch). |
 | `GSTACK_BROWSE_MAX_HTML_BYTES` | 52428800 (50MB) | `load-html` size cap |
 | `GSTACK_SECURITY_OFF` | unset | Emergency kill switch — disable ML classifier |
 | `GSTACK_STEALTH` | unset | Set to `extended` (also accepts `1`/`true`) to layer six aggressive patches (WebGL spoof, faked plugins, mediaDevices) on top of Layer C. Actively lies; can break sites. |

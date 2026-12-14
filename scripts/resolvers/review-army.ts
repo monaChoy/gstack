@@ -14,6 +14,33 @@ import { CC_BACKGROUND_DEFAULT_SINCE, FOREGROUND_IF_AVAILABLE, BACKGROUND_RECOVE
 import { learningsCapture, LEARNINGS_VERDICT } from './learnings';
 import { DEFENSIVE_REVIEW_FRAMING, fixtureSummaryMode } from './defensive-review';
 
+const LIGHT_RELIABILITY_SPECIALIST_BLOCK = [
+  '',
+  '',
+  'Light reliability specialist prompt (used automatically when `DISPATCH` carries `brief=light-reliability`: `REVIEW_CLASS: code`, `depth=light` not raised to `standard`, zero risk signals or classifier errors, not `class=gate`, no forced Security, and no targeted classes):',
+  '"You are a specialist reliability and correctness reviewer. Read the checklist at {checklist path}, then run',
+  '`DIFF_BASE=<diff-base> && git diff "$DIFF_BASE" <exclude>` to get the diff. Apply the checklist against the diff, focusing on correctness, edge cases, data integrity, failure modes, and regression-test coverage.',
+  '',
+  '`NO FINDINGS` alone is the expected, complete result for a clean diff; never invent an item. Otherwise output one JSON object per finding per line, 400 words at most:',
+  '{\\"severity\\":\\"CRITICAL|INFORMATIONAL\\",\\"confidence\\":N,\\"path\\":\\"file\\",\\"line\\":N,\\"category\\":\\"category\\",\\"summary\\":\\"description\\",\\"fix\\":\\"recommended fix\\",\\"fingerprint\\":\\"path:line:category\\",\\"specialist\\":\\"name\\"}',
+  '',
+  'Required fields: severity, confidence, path, category, summary, specialist.',
+  'Optional: line, fix, fingerprint, evidence, test_stub, advisory, evidence_paths, helper_target, cause.',
+  'CRITICAL means a test that would fail, a production break, wrong behavior, or silent data corruption or loss; everything else is INFORMATIONAL.',
+  'A defect the diff causes but that shows elsewhere (a caller broken by a changed signature, a consumer of a removed export) keeps the victim as `path` and names the changed line in `cause`: {\\"cause\\":{\\"path\\":\\"file\\",\\"line\\":N}}. Without it the finding reads as pre-existing code.',
+  '',
+  'Leave extraction advice to the core shared-code check; report real defects in duplicated code independently, keep advisory metadata on structural advice, and never call a demonstrated defect advisory because a shared helper could fix it.',
+  '',
+  'If you can write a test that would catch this issue, include it in the `test_stub` field.',
+  'Use the detected test framework ({TEST_FW}). Write a minimal skeleton — describe/it/test',
+  'blocks with clear intent. Skip test_stub for architectural or design-only findings.',
+  '',
+  'Output nothing else: no preamble, no summary or commentary.',
+  '',
+  'Stack context: {STACK}',
+  `Past learnings: {learnings or 'none'}"`,
+].join('\n');
+
 function generateSpecialistSelection(ctx: TemplateContext): string {
   const isShip = ctx.skillName === 'ship';
   const stepSel = isShip ? '9.1' : '4.5';
@@ -74,21 +101,19 @@ Select specialists from the scope signals above.
 
 Right-size dispatch to concrete risk triggers on the changed files. Use the \`gstack-review-precision select\` output printed in the scope step above (or rerun it with those printed \`DIFF_LINES\`, \`CHANGED_PATHS\`, and \`SCOPE_*\` values); if the helper is absent, apply these rules directly:
 
+**Lean default (single-pass inline — 0 subagents):** Standalone \`/review\` runs single-pass inline by default at every diff size (no automatic \`PROD_DIFF_LINES >= 100\`, \`DIFF_LINES > 200\` \`cross-cutting\`, or \`DIFF_LINES > 300\` fanout). Without an explicit opt-in flag (\`--army\`, \`--deep\`, \`--all-specialists\`, \`--<specialist>\`, \`"full review"\`, \`"structured review"\`, or \`"P1 gate"\`), \`gstack-review-precision select\` returns \`reviewMode: "single-pass-inline"\` and \`edgeCaseAuditMode: "inline"\`. Dispatch \`0\` specialists (\`Dispatching 0 specialists: none.\`), apply any printed \`focus hints\` inline during Step 4, and run Step 4.8 edge-case audit inline in the main thread (0 subagent spawns).
+
+**Opt-in Review Army (\`--army\` / \`--deep\` / \`--all-specialists\` / \`--<specialist>\` / \`"full review"\` / \`"structured review"\` / \`"P1 gate"\`):** Pass the matching flag (\`--army\` is an exact alias of \`--deep\`; \`--all-specialists\`; or \`--force <name>\`, which exits 2 naming valid specialists on unknown input) to \`gstack-review-precision select\`. Pure docs diffs \`<= 200\` lines still dispatch \`0\` specialists unless forced; otherwise dispatch the matched specialists below in parallel.
+
 **If DIFF_LINES < 50:** Skip all specialists except State Machines (item 9 decides it). Print: "Small diff ($DIFF_LINES lines) — specialists skipped." Continue to Step ${stepMerge} with the core findings and an empty or State Machines-only specialist list, then the parent's Exploratory QA step and ${nextStep}. Small diffs skip fan-out, never the parent-owned smoke probes or core shared-code checks.
 
-**Small low-risk diff (PROD_DIFF_LINES < 100 and DIFF_LINES < 500, zero high-risk triggers — single-pass inline mode):** When \`gstack-review-precision select\` reports \`smallLowRisk: true\` (\`reviewMode: "single-pass-inline"\` — i.e., non-test production diff \`PROD_DIFF_LINES < 100\` and total \`DIFF_LINES < 500\`, \`SCOPE_AUTH=false\`, \`SCOPE_MIGRATIONS=false\`, \`SCOPE_API=false\`, \`SCOPE_STATE_MACHINE != true\`, zero auth/security/secret/money/gate/migration/API/state-machine/concurrency/perf hot-path files, and no \`--deep\`, \`--all-specialists\`, or \`--<specialist>\` override), dispatch \`0\` specialists (\`Dispatching 0 specialists: none.\`) and run Step 4.8 edge-case audit inline in the main thread (0 subagent spawns).
-
-**Pure docs diff (DIFF_LINES <= 200):** Dispatch \`0\` specialists (\`Dispatching 0 specialists: none.\`). If \`DIFF_LINES > 200\`, dispatch \`cross-cutting\` only.
-
-**Focused diffs (50 <= DIFF_LINES <= 300, non-single-pass):** Dispatch ONLY specialists whose concrete risk triggers match the changed files (skip advisory-only specialists and unmatched domains). **Large diffs (DIFF_LINES > 300):** Dispatch every matched specialist below with no fan-out cap, plus \`cross-cutting\` per \`DIFF_LINES > 200\`.
-
-1. **Testing** — non-doc code diff on non-single-pass diffs (\`PROD_DIFF_LINES >= 100\` or \`DIFF_LINES >= 500\`, or \`>= 50\` lines when a high-risk trigger or \`--deep\` is active, or \`--testing\`). Read \`${ctx.paths.skillRoot}/review/specialists/testing.md\`
+1. **Testing** — non-doc code diff \`>= 50\` lines under \`--army\`/\`--deep\` (or \`--testing\`). Read \`${ctx.paths.skillRoot}/review/specialists/testing.md\`
 2. **Maintainability** — opt-in advisory only (\`--maintainability\` or \`--all-specialists\`; \`blocking: no\`). Read \`${ctx.paths.skillRoot}/review/specialists/maintainability.md\`
 3. **Security** — if SCOPE_AUTH=true or auth/token/session/secret/permission/shell/guard/policy/webhook paths changed (on \`DIFF_LINES > 300\`, also if SCOPE_BACKEND=true). Read \`${ctx.paths.skillRoot}/review/specialists/security.md\`
 4. **Performance** — only if query/cache/pool/worker/queue/stream/database/repository/store/loader/search/perf hot-path files changed (not generic SCOPE_BACKEND or SCOPE_FRONTEND). Read \`${ctx.paths.skillRoot}/review/specialists/performance.md\`
 5. **Data Migration** — if SCOPE_MIGRATIONS=true or migration/schema/SQL paths changed. Read \`${ctx.paths.skillRoot}/review/specialists/data-migration.md\`
 6. **API Contract** — if SCOPE_API=true or route/controller/handler/schema/OpenAPI/GraphQL/RPC paths changed. Read \`${ctx.paths.skillRoot}/review/specialists/api-contract.md\`
-7. **Design** — if SCOPE_FRONTEND=true or UI/component/CSS/HTML paths changed on non-single-pass diffs (\`PROD_DIFF_LINES >= 100\`, \`DIFF_LINES >= 500\`, high-risk, or \`--design\`/\`--deep\`). Use the existing design review checklist at \`${ctx.paths.skillRoot}/review/design-checklist.md\` and run the mechanical pass at the top of that checklist (the user-installed design detector, when present) before the LLM items
+7. **Design** — if SCOPE_FRONTEND=true or UI/component/CSS/HTML paths changed under \`--army\`/\`--deep\` (or \`--design\`). Use the existing design review checklist at \`${ctx.paths.skillRoot}/review/design-checklist.md\` and run the mechanical pass at the top of that checklist (the user-installed design detector, when present) before the LLM items
 8. **Simplification** — advisory-only (\`blocking: no\`): only if non-doc code \`DIFF_LINES > 300\` (or \`--simplification\`). Read \`${ctx.paths.skillRoot}/review/specialists/simplification.md\`. Advisory-only lens: hunts unrequested structure (hand-rolled stdlib, one-implementation abstractions, dependencies duplicating platform features), never coverage.
 9. **State Machines** — if \`SCOPE_STATE_MACHINE=true\` or state-machine/transition/workflow paths changed (on \`DIFF_LINES > 300\`, also if \`SCOPE_STATE_MACHINE=unknown\`; on \`DIFF_LINES <= 300\`, \`unknown\` alone does NOT dispatch State Machines unless \`--state-machines\` or \`--all-specialists\` is passed): read \`${ctx.paths.skillRoot}/review/specialists/state-machines.md\`, run \`${ctx.paths.binDir}/gstack-state-matrix outfile\`, Read the file it prints, write the full output there, then run \`${ctx.paths.binDir}/gstack-state-matrix check <file>\` on it.`}
 
@@ -104,7 +129,7 @@ For each conditional specialist that passed scope gating, read the \`gstack-spec
 
 Print the selection:
 "Dispatching N specialists: [names]. Skipped: [names] (scope not detected). Gated: [names] (0 findings in N+ reviews)."${isShip ? '' : `
-Only names go on that line. When DIFF_LINES > 200 (and not in single-pass inline mode), name \`cross-cutting\` there too (it counts in N) and dispatch it after the others return, as Cross-Cutting Defensive Review dispatch below says.`}`;
+Only names go on that line. In opt-in multi-agent mode (\`--army\`/\`--deep\`/\`--all-specialists\`) when DIFF_LINES > 200, name \`cross-cutting\` there too (it counts in N) and dispatch it after the others return, as Cross-Cutting Defensive Review dispatch below says.`}`;
 }
 
 /**
@@ -179,7 +204,7 @@ blocks with clear intent. Skip test_stub for architectural or design-only findin
 Output nothing else: no preamble, no summary or commentary.
 
 Stack context: {STACK}
-Past learnings: {learnings or 'none'}"
+Past learnings: {learnings or 'none'}"${ctx.skillName === 'ship' ? LIGHT_RELIABILITY_SPECIALIST_BLOCK : ''}
 
 **Subagent configuration:**
 - Use \`subagent_type: "general-purpose"\`
@@ -335,7 +360,7 @@ function generateRedTeam(ctx: TemplateContext): string {
   const fixFirstRef = isShip ? 'Step 9.3 dedup, then Step 9.4 Fix-First' : 'Step 5 Fix-First';
   return `### ${isShip ? 'Red Team' : 'Cross-Cutting Defensive Review'} dispatch (conditional)
 
-**Activation:** Only if ${isShip ? 'DIFF_LINES > 200' : 'DIFF_LINES > 200 (and not in single-pass inline mode)'} OR any specialist produced a CRITICAL finding.
+**Activation:** Only if ${isShip ? 'DIFF_LINES > 200' : 'in opt-in multi-agent mode (`--army`/`--deep`/`--all-specialists`/`--cross-cutting`) with DIFF_LINES > 200'} OR any specialist produced a CRITICAL finding.
 
 If activated, dispatch one more subagent via the Agent tool (pass ${FOREGROUND_IF_AVAILABLE} — foreground; subagents default to background since ${CC_BACKGROUND_DEFAULT_SINCE}; ${BACKGROUND_RECOVERY})
 

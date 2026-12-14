@@ -10,12 +10,13 @@ import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { bunIsolationArgs } from '../../lib/bun-isolation';
 import { PR303, PR303_RERUN_PASSED, ciRest, ciShimCases, type CiAtCommit } from '../../test/helpers/ci-attempts-fixture';
 import { gitFixtureTemplate, rebindGitDir } from '../../test/helpers/git-fixture-template';
 import {
-  BACKSTOP_CHECK, CUT_WORKFLOW, FLOOR_HOURS, NEVER_GATING_WORKFLOWS, NOTES_CAP, NOTES_REF, REQUIRED_CHECK, SCHEDULED_GRACE_HOURS, changelogEntries, compareVersions, cutRelease, describePlan, floorStatus,
-  gateVerdict, gitIn, planRelease, readTrainNotes, releaseName, releaseNotes, sanitizeReason, stableMovedAt, verifyRegression, verifySecurity, type Gh, type Git, type TrainEvidence,
+  BACKSTOP_CHECK, CUT_WORKFLOW, FLOOR_HOURS, NEVER_GATING_WORKFLOWS, NOTES_CAP, NOTES_REF, REQUIRED_CHECK, RETIRED_NEVER_GATING_WORKFLOWS, SCHEDULED_GRACE_HOURS, changelogEntries, compareVersions, cutRelease, describePlan, floorStatus,
+  gateVerdict, gitIn, planDaily, planRelease, readTrainNotes, releaseName, releaseNotes, sanitizeReason, stableMovedAt, verifyRegression, verifySecurity, type Gh, type Git, type TrainEvidence,
 } from '../scripts/release-cut';
 import { changeLine, changeSources, changesIn, type NotesSources } from '../scripts/release-notes';
 import { BENCHMARK, waiverFromTag } from '../lib/release-benchmark';
@@ -265,6 +266,94 @@ describe('release-cut: planning', () => {
     if (thawed.ok) expect(thawed.plan.via).toBe('train ok1');
   });
 
+  // Value: protects=failed git notes list or cat-file blob after a successful fetch refuses the release cut (nonzero in CLI, zero release advancement)
+  // instead of returning empty records and silently dropping an active RED release hold, while empty refs and unrelated notes still pass;
+  // fails_when=notes list error or cat-file blob error falls through as no freeze and admits a commit via main-backstop;
+  // why_new=the existing readTrainNotes test breaks fetch only and tests junk JSON blobs whose cat-file succeeded; seam=wrapped Git runner and CLI git/gh PATH shims; no_claim=real git object corruption
+  test('readTrainNotes: failed git notes list or cat-file blob after a successful fetch refuses the cut; empty refs and unrelated notes still pass', () => {
+    const f = fixture();
+    const redRecord = { schema: 1, kind: 'release', repo_key: 'k', sha: f.shas['1.0.2']!, verdict: 'RED', run: { id: 41, url: 'u' }, red_cases: ['case-a'], created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' };
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'add', '-f', '-m', JSON.stringify(redRecord), f.shas['1.0.2']!);
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'add', '-f', '-m', JSON.stringify({ kind: 'unrelated', note: 'hello' }), f.shas['1.0.1']!);
+    git(f.seed, 'push', '-q', '-f', 'origin', NOTES_REF);
+    const redBlob = git(f.seed, 'notes', '--ref=' + NOTES_REF, 'list', f.shas['1.0.2']!);
+
+    const baseline = planRelease({ repo: f.repo, git: f.git, gh: f.gh });
+    expect(baseline.ok).toBe(false);
+    if (!baseline.ok) { expect(baseline.code).toBe('REFUSED'); expect(baseline.message).toContain('release gate red on ' + f.shas['1.0.2']!.slice(0, 12)); }
+
+    let listFetches = 0;
+    const failList: Git = (args) => {
+      if (args[0] === 'fetch') { const r = f.git(args); if (r.ok) listFetches++; return r; }
+      if (args[0] === 'notes' && args.includes('list')) return { ok: false, out: 'fatal: corrupt notes tree' };
+      return f.git(args);
+    };
+    const listedErr = readTrainNotes(failList);
+    expect(listFetches).toBe(1);
+    expect(listedErr.ok).toBe(false);
+    expect(listedErr.freeze).toBeNull();
+    expect(listedErr.error).toBe('cannot list ' + NOTES_REF + ': fatal: corrupt notes tree');
+    const refusedList = planRelease({ repo: f.repo, git: failList, gh: f.gh });
+    expect(refusedList).toEqual({ ok: false, code: 'REFUSED', message: 'cannot list ' + NOTES_REF + ': fatal: corrupt notes tree' });
+    expect(git(f.origin, 'for-each-ref', 'refs/heads/stable')).toBe('');
+    expect(f.state.calls.some(c => c[0] === 'release' && c[1] === 'create')).toBe(false);
+
+    let catFetches = 0;
+    const failCat: Git = (args) => {
+      if (args[0] === 'fetch') { const r = f.git(args); if (r.ok) catFetches++; return r; }
+      if (args[0] === 'cat-file' && args[1] === 'blob' && args[2] === redBlob) return { ok: false, out: 'fatal: missing blob object ' + redBlob };
+      return f.git(args);
+    };
+    const catErr = readTrainNotes(failCat);
+    expect(catFetches).toBe(1);
+    expect(catErr.ok).toBe(false);
+    expect(catErr.freeze).toBeNull();
+    expect(catErr.error).toContain('cannot read note ' + redBlob.slice(0, 12) + ' in ' + NOTES_REF + ': fatal: missing blob object');
+    const refusedCat = planRelease({ repo: f.repo, git: failCat, gh: f.gh });
+    expect(refusedCat.ok).toBe(false);
+    if (!refusedCat.ok) { expect(refusedCat.code).toBe('REFUSED'); expect(refusedCat.message).toContain('cannot read note ' + redBlob.slice(0, 12)); }
+    expect(git(f.origin, 'for-each-ref', 'refs/heads/stable')).toBe('');
+    expect(f.state.calls.some(c => c[0] === 'release' && c[1] === 'create')).toBe(false);
+
+    if (process.platform !== 'win32') {
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8', timeout: 10_000 }).trim();
+      const origPath = (process.env.PATH ?? '').replace(/'/g, "'\\''");
+      const shim = path.join(f.base, 'shim-notes-err');
+      fs.mkdirSync(shim);
+      fs.writeFileSync(path.join(shim, 'gh'), '#!/usr/bin/env bash\ncase "$*" in\n' + ciShimCases(GREEN) + '  *) exit 1 ;;\nesac\n', { mode: 0o755 });
+      const runCli = (gitBody: string, ...args: string[]) => {
+        fs.writeFileSync(path.join(shim, 'git'), '#!/usr/bin/env bash\n' + gitBody + "\nPATH='" + origPath + "' exec \"" + realGit + '" "$@"\n', { mode: 0o755 });
+        return spawnSync(process.execPath, [...bunIsolationArgs(), 'run', path.join(path.resolve(import.meta.dir, '..', '..'), 'crew', 'scripts', 'release-cut.ts'), '--repo', f.repo, ...args],
+          { cwd: f.work, encoding: 'utf8', timeout: 60_000, env: cliEnv(shim) });
+      };
+      const cliList = runCli('if [ "$1" = "notes" ] && [ "$3" = "list" ]; then echo "fatal: corrupt notes tree" >&2; exit 128; fi');
+      expect(cliList.status, cliList.stdout + cliList.stderr).toBe(1);
+      expect(cliList.stdout.split('\n')[0]).toBe('REFUSED: cannot list ' + NOTES_REF + ': fatal: corrupt notes tree');
+      const cliListDry = runCli('if [ "$1" = "notes" ] && [ "$3" = "list" ]; then echo "fatal: corrupt notes tree" >&2; exit 128; fi', '--dry-run');
+      expect(cliListDry.status, cliListDry.stdout + cliListDry.stderr).toBe(1);
+      const cliCat = runCli('if [ "$1" = "cat-file" ] && [ "$2" = "blob" ] && [ "$3" = "' + redBlob + '" ]; then echo "fatal: missing blob object" >&2; exit 128; fi');
+      expect(cliCat.status, cliCat.stdout + cliCat.stderr).toBe(1);
+      expect(cliCat.stdout.split('\n')[0]).toContain('REFUSED: cannot read note ' + redBlob.slice(0, 12));
+      expect(git(f.origin, 'for-each-ref', 'refs/heads/stable')).toBe('');
+      expect(git(f.origin, 'for-each-ref', 'refs/tags')).toBe('');
+    }
+
+    // Benign controls: an existing empty notes ref (fetch ok, notes list ok + empty) and unrelated/non-JSON notes still pass.
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'remove', f.shas['1.0.2']!);
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'remove', f.shas['1.0.1']!);
+    git(f.seed, 'push', '-q', '-f', 'origin', NOTES_REF);
+    const emptyRead = readTrainNotes(f.git);
+    expect([emptyRead.ok, emptyRead.error, emptyRead.freeze]).toEqual([true, null, null]);
+    expect(planRelease({ repo: f.repo, git: f.git, gh: f.gh }).ok).toBe(true);
+
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'add', '-f', '-m', 'plain text note', f.shas['1.0.0']!);
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'add', '-f', '-m', JSON.stringify({ kind: 'unrelated', value: 1 }), f.shas['1.0.1']!);
+    git(f.seed, 'push', '-q', '-f', 'origin', NOTES_REF);
+    const unrelatedRead = readTrainNotes(f.git);
+    expect([unrelatedRead.ok, unrelatedRead.error, unrelatedRead.freeze]).toEqual([true, null, null]);
+    expect(planRelease({ repo: f.repo, git: f.git, gh: f.gh }).ok).toBe(true);
+  }, 30_000);
+
   test('GST-1133: a backstop freeze left from before release_gate stands until a GREEN release gate on a commit that contains its main; a train freeze ignores the gate', () => {
     const f = fixture();
     const add = (record: unknown, on: string) => { git(f.seed, 'notes', '--ref=' + NOTES_REF, 'add', '-f', '-m', JSON.stringify(record), on); git(f.seed, 'push', '-q', '-f', 'origin', NOTES_REF); };
@@ -445,7 +534,7 @@ describe('release-cut: the cut sets aside its own check runs (GST-2463)', () => 
   // why_new=the list had no wiring check and missed mutation-report.yml (GST-4095); seam=the workflow files themselves; no_claim=GitHub's required checks
   test('every never-gating workflow exists, has no pull_request or push trigger, and its header says it never blocks', () => {
     const root = path.resolve(import.meta.dir, '../..');
-    expect(NEVER_GATING_WORKFLOWS).toEqual(expect.arrayContaining(['.github/workflows/windows-free-tests.yml', '.github/workflows/mutation-report.yml', '.github/workflows/trunk-flaky-tests.yml']));
+    expect(NEVER_GATING_WORKFLOWS).toEqual(expect.arrayContaining(['.github/workflows/windows-free-tests.yml', '.github/workflows/mutation-report.yml']));
     for (const wf of NEVER_GATING_WORKFLOWS) {
       const text = fs.readFileSync(path.join(root, wf), 'utf-8');
       const on = /^on:\n((?:[ #].*\n|\n)*)/m.exec(text)?.[1] ?? '';
@@ -454,6 +543,26 @@ describe('release-cut: the cut sets aside its own check runs (GST-2463)', () => 
       const header = text.slice(0, text.search(/^on:/m)).split('\n').filter(l => l.startsWith('#')).join(' ');
       expect(header).toMatch(/never blocks|not a PR gate|report-only|DETECTION ONLY|NON-BLOCKING|no verdict/);
     }
+    expect(RETIRED_NEVER_GATING_WORKFLOWS).toContain('.github/workflows/trunk-flaky-tests.yml');
+    for (const wf of RETIRED_NEVER_GATING_WORKFLOWS) {
+      expect(NEVER_GATING_WORKFLOWS).not.toContain(wf);
+      expect(fs.existsSync(path.join(root, wf))).toBe(false);
+    }
+  });
+
+  // Value: protects=historical check runs from retired non-blocking workflows (such as a cancelled trunk-flaky-tests.yml run on an older commit in the 7-day scan window or a hotfix pin) stay set aside after the workflow file is deleted; fails_when=gateVerdict rejects a green commit because a historical retired-workflow check run was cancelled or failed; seam=crew/scripts/release-cut.ts gateVerdict; no_claim=live GitHub API retention
+  test('gateVerdict: historical check runs from retired non-blocking workflows stay set aside', () => {
+    const evidence = gatedBy(sha, '46088945889');
+    const retired = { id: 9300, path: '.github/workflows/trunk-flaky-tests.yml', jobs: [73001] };
+    expect(RETIRED_NEVER_GATING_WORKFLOWS).toContain(retired.path);
+    const api = workflowRuns(sha, [ownWorkflow, retired, { id: 555, path: '.github/workflows/evals.yml', jobs: [70555] }]);
+    const runOf = (status: string, conclusion: string | null, id = 73001) => ({ id, name: 'Trunk Flaky Tests (detection only)', status, conclusion }) as CheckRun;
+    for (const run of [runOf('completed', 'cancelled'), runOf('completed', 'failure'), runOf('in_progress', null)]) {
+      expect(gateVerdict(ghFor([...unbacked, run], api), 'o/r', sha, { evidence })).toEqual({ green: true, via: 'release gate run 46088945889' });
+      expect(gateVerdict(ghFor([...GREEN, run], api), 'o/r', sha)).toEqual({ green: true, via: BACKSTOP_CHECK });
+    }
+    expect(gateVerdict(ghFor([...unbacked, runOf('completed', 'cancelled', 70555)], api), 'o/r', sha, { evidence }))
+      .toEqual({ green: false, why: 'red check runs: Trunk Flaky Tests (detection only)', pending: false });
   });
 
   const note = (f: ReturnType<typeof fixture>, record: unknown, on: string) => {
@@ -777,6 +886,76 @@ describe('release-cut: cutting, hotfixes and the forward-only stable', () => {
     if (!nothing.ok) expect(nothing.message).toBe('origin/main ' + hot.slice(0, 12) + ' is already released as v1.0.4; nothing newer is green');
   });
 
+  // Value: protects=an unpublished stable GitHub Release is still recovered by planRelease and planDaily past the 7-day commit window (day 8+)
+  // while keeping normal release gates (active freeze, green checks, readable release API) intact; fails_when=the 7-day empty-window NOTHING_NEW
+  // return fires before checking whether stable's annotated tag has a published GitHub Release, stranding the release forever;
+  // why_new=prior half-done tests ran inside the 7-day window only; seam=fake gh + shifted clock (day 8); no_claim=live GitHub Release creation
+  test('an unpublished stable GitHub Release is still recovered on day 8+ by planRelease and planDaily while keeping normal gates intact', () => {
+    const f = fixture();
+    f.state.createFails = 'v1.0.3';
+    const first = planRelease({ repo: f.repo, git: f.git, gh: f.gh });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(cutRelease(first.plan, { repo: f.repo, git: f.git, gh: f.gh, notesDir: f.base }).ok).toBe(false);
+    delete f.state.createFails;
+    f.refresh();
+
+    const dayEight = () => Date.now() + 8 * 86_400_000;
+
+    // Day 8: rev-list --since is empty, yet planRelease and planDaily still recover the unpublished stable release.
+    const planned = planRelease({ repo: f.repo, git: f.git, gh: f.gh, now: dayEight });
+    expect(planned.ok, JSON.stringify(planned)).toBe(true);
+    if (!planned.ok) return;
+    expect(planned.plan.sha).toBe(f.shas['1.0.3']);
+    expect(planned.plan.stableAt).toBe(true);
+    expect(planned.plan.tag).toBe('v1.0.3');
+    expect(planned.plan.floor.verdict).toBe('finishing');
+
+    const daily = planDaily({ repo: f.repo, git: f.git, gh: f.gh, now: dayEight });
+    expect(daily.planned.ok, JSON.stringify(daily)).toBe(true);
+    expect(daily.decision?.action).toBe('cut');
+    expect(daily.decision?.lines[0]).toBe('DAILY: cut (finishing the cut that already moved stable)');
+
+    // Normal gates stay intact on day 8: a failing check refuses with NO_GREEN_COMMIT.
+    f.state.checks[f.shas['1.0.3']!] = backstop('completed', 'failure');
+    const redCheck = planRelease({ repo: f.repo, git: f.git, gh: f.gh, now: dayEight });
+    expect(redCheck.ok).toBe(false);
+    if (!redCheck.ok) expect(redCheck.code).toBe('NO_GREEN_COMMIT');
+    delete f.state.checks[f.shas['1.0.3']!];
+
+    // Normal gates stay intact on day 8: an active freeze refuses with REFUSED.
+    const freeze = { schema: 1, kind: 'freeze', repo_key: 'k', train: 't1', reason: 'red hold', created_at: 'x', cleared_at: null };
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'add', '-f', '-m', JSON.stringify(freeze), 'HEAD');
+    git(f.seed, 'push', '-q', '-f', 'origin', NOTES_REF);
+    const frozen = planRelease({ repo: f.repo, git: f.git, gh: f.gh, now: dayEight });
+    expect(frozen.ok).toBe(false);
+    if (!frozen.ok) expect(frozen.code).toBe('REFUSED');
+    git(f.seed, 'notes', '--ref=' + NOTES_REF, 'add', '-f', '-m', JSON.stringify({ ...freeze, cleared_at: 'y' }), 'HEAD');
+    git(f.seed, 'push', '-q', '-f', 'origin', NOTES_REF);
+
+    // Unreadable release API on day 8 fails closed with FLOOR_UNKNOWN rather than silently reporting NOTHING_NEW.
+    const flakyGh: Gh = (args) => args[0] === 'release' && args[1] === 'view' ? { status: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' } : f.gh(args);
+    const unreadable = planRelease({ repo: f.repo, git: f.git, gh: flakyGh, now: dayEight });
+    expect(unreadable.ok).toBe(false);
+    if (!unreadable.ok) expect(unreadable.code).toBe('FLOOR_UNKNOWN');
+
+    // Finishing the release publishes v1.0.3; afterward day 8 cleanly reports NOTHING_NEW / daily no-op.
+    const finished = cutRelease(planned.plan, { repo: f.repo, git: f.git, gh: f.gh, notesDir: f.base });
+    expect(finished.ok, finished.lines.join('\n')).toBe(true);
+    expect(finished.lines).toEqual([
+      'TAG: v1.0.3 already names ' + f.shas['1.0.3']!.slice(0, 12),
+      'STABLE: already at ' + f.shas['1.0.3']!.slice(0, 12),
+      'RELEASE: v1.0.3 published https://github.com/o/r/releases/tag/v1.0.3',
+    ]);
+    const afterPlan = planRelease({ repo: f.repo, git: f.git, gh: f.gh, now: dayEight });
+    expect(afterPlan.ok).toBe(false);
+    if (!afterPlan.ok) expect(afterPlan.code).toBe('NOTHING_NEW');
+    const afterDaily = planDaily({ repo: f.repo, git: f.git, gh: f.gh, now: dayEight });
+    expect(afterDaily.planned.ok).toBe(false);
+    if (!afterDaily.planned.ok) expect(afterDaily.planned.code).toBe('NOTHING_NEW');
+    expect(afterDaily.decision?.action).toBe('noop');
+  });
+
   test('stable never moves backwards, a side-branch ref is refused, and a tag naming another commit is refused', () => {
     const f = fixture();
     git(f.seed, 'push', '-q', 'origin', f.shas['1.0.2'] + ':refs/heads/stable');
@@ -891,6 +1070,89 @@ function cutFirst(f: ReturnType<typeof fixture>) {
   if (moved.at === null) throw new Error(moved.why);
   return moved.at;
 }
+
+describe('release-cut: retired workflow recovery', () => {
+  function tagged(badNotes = false) {
+    const f = fixture();
+    cutFirst(f);
+    const ref = f.release('1.0.4', 'Workflow recovery.');
+    f.refresh();
+    const ctx = { repo: f.repo, git: f.git, gh: f.gh, now: pastFloor };
+    const initial = planRelease({ ...ctx, ref });
+    if (!initial.ok) throw new Error(initial.code);
+    const { tag, notes } = initial.plan;
+    const record = 'Incident-20261213: fixture notes=' + createHash('sha256').update(badNotes ? 'different' : notes).digest('hex');
+    git(f.seed, 'tag', '-a', tag, ref, '-m', record);
+    git(f.seed, 'push', '-q', 'origin', 'refs/tags/' + tag);
+    f.refresh();
+    const move = () => {
+      git(f.origin, 'update-ref', 'refs/heads/stable', ref, f.shas['1.0.3']!);
+      f.refresh();
+    };
+    return { f, ctx, ref, tag, notes, record, move };
+  }
+
+  test('retired CLI arguments fail before ordinary dispatch even without --dry-run', () => {
+    const f = fixture();
+    const before = git(f.origin, 'show-ref');
+    for (const args of [['--incident-20261213', 'workflow-recovery'], ['--publish-20261213']]) {
+      const r = spawnSync(process.execPath, [...bunIsolationArgs(), '--no-install', 'run', path.resolve(import.meta.dir, '../scripts/release-cut.ts'),
+        '--repo', f.repo, '--ref', f.shas['1.0.3']!, ...args], { cwd: f.work, timeout: 10_000, encoding: 'utf8' });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('No release was attempted');
+      expect(git(f.origin, 'show-ref')).toBe(before);
+    }
+  });
+
+  for (const rolledBack of [false, true]) test(`tag only after ${rolledBack ? 'rollback' : 'expiry before stable push'} is never retried, even as an ordinary cut`, () => {
+    const { f, ref, ctx, move } = tagged();
+    if (rolledBack) {
+      move();
+      git(f.origin, 'update-ref', 'refs/heads/stable', f.shas['1.0.3']!, ref);
+      f.refresh();
+    }
+    const before = git(f.origin, 'show-ref');
+    expect(planRelease({ ...ctx, ref })).toMatchObject({ ok: false, code: 'REFUSED', message: expect.stringContaining('INCIDENT_PARTIAL') });
+    expect(git(f.origin, 'show-ref')).toBe(before);
+  });
+
+  test('lost stable acknowledgment stops writes; ordinary finish after expiry preserves the evidence and does not move stable twice', () => {
+    const { f, ctx, tag, notes, record, move } = tagged();
+    move();
+    const before = git(f.origin, 'show-ref');
+    const finish = planRelease(ctx);
+    if (!finish.ok) throw new Error(finish.code);
+    expect(finish.plan.stableAt).toBeTrue();
+    expect(finish.plan.notes).toBe(notes + '\n\n' + record + '\n');
+    const writes: string[] = [];
+    const tracked: Git = args => {
+      if (args[0] === 'push' || args[0] === 'tag') writes.push(args[0]);
+      return f.git(args);
+    };
+    expect(cutRelease(finish.plan, { ...ctx, git: tracked, notesDir: f.base }).ok).toBeTrue();
+    expect(writes).toEqual([]);
+    expect(git(f.origin, 'show-ref')).toBe(before);
+    expect(f.state.released.has(tag)).toBeTrue();
+    expect(planRelease(ctx)).toMatchObject({ ok: false, code: 'NOTHING_NEW' });
+  });
+
+  test('historical recovery refuses changed notes, uncertain release state or a rollback after planning', () => {
+    const bad = tagged(true);
+    bad.move();
+    expect(planRelease(bad.ctx)).toMatchObject({ ok: false, code: 'REFUSED', message: expect.stringContaining('release notes differ') });
+    const { f, ctx, tag, ref, move } = tagged();
+    move();
+    const finish = planRelease(ctx);
+    if (!finish.ok) throw new Error(finish.code);
+    const unknown: Gh = args => args[0] === 'api' ? { status: 1, stdout: '', stderr: 'HTTP 503' } : f.gh(args);
+    expect(cutRelease(finish.plan, { ...ctx, gh: unknown, notesDir: f.base }).ok).toBeFalse();
+    git(f.origin, 'update-ref', 'refs/heads/stable', f.shas['1.0.3']!, ref);
+    const before = git(f.origin, 'show-ref');
+    expect(cutRelease(finish.plan, { ...ctx, notesDir: f.base }).ok).toBeFalse();
+    expect(f.state.released.has(tag)).toBeFalse();
+    expect(git(f.origin, 'show-ref')).toBe(before);
+  });
+});
 
 describe('release-cut: the 72-hour floor', () => {
   // Value: protects=Garry's rule that stable moves at most once per 72 h (2026-10-27), measured from the tag time of the release stable points at, with a 3 h

@@ -25,9 +25,11 @@ pending 300 characters, words 2,000). Exit 2. Nothing was written.
 `rule` and `lane-exception` refuse with this code too: a `--head` that is not
 a commit in the repository, a reason that is missing or holds a newline or
 control character, a `--by` naming gstack (a crew named `GStack <Name>`, such as
-`GStack Minder`, is not gstack and may record), any record while this checkout
-holds an open /gstack-ship run, and for `lane-exception` a `--files` list that is
-empty or holds whitespace. `add` refuses a `ruled_note` or
+`GStack Minder`, is not gstack and may record), `lane-exception` or `rule
+--not-security` while this checkout holds an open /gstack-ship run (`rule`
+without `--owner-ref` during an open run refuses with
+[`APPROVAL_RULING_RUN_OPEN`](#approval-ruling-run-open) instead), and for
+`lane-exception` a `--files` list that is empty or holds whitespace. `add` refuses a `ruled_note` or
 `test_lane_exception` scope ([ruled notes](../../docs/ship-policy.md#ruled-notes),
 [test-lane exceptions](../../docs/ship-policy.md#test-lane-exceptions)).
 `rule` refuses an `--owner-ref` that is not
@@ -38,23 +40,37 @@ without `--by`). Each of these checks prints its own line, and the shape
 refusal never repeats the rejected ref.
 
 **Fix.** Rerun the same command with the flag the line names, inside its caps
-(`gstack-approvals --help` lists each command's flags). A
-ruling or a test-lane exception is the owner's: record it from the owner's
-session, outside the lane's /gstack-ship run.
+(`gstack-approvals --help` lists each command's flags). A test-lane exception
+and `rule --not-security` must be recorded after the checkout's /gstack-ship
+run has ended (`finished` or `abandoned`); for a ruling while a run is open,
+relay it with `--owner-ref` ([ruled notes](../../docs/ship-policy.md#ruled-notes)).
 
 <a id="approval-ruling-run-open"></a>
 ### `gstack-approvals rule: ... (APPROVAL_RULING_RUN_OPEN)`
 
-**Meaning.** A /gstack-ship run is open on this checkout (its marker is in the git dir until
-finish), and `rule` was given no `--owner-ref`. A ruling is the owner's, and the run's own
-runner never rules on the findings it is stopped on. Exit 2. Nothing was written.
+**Meaning.** This checkout holds an open /gstack-ship run record (state `open`, `stopped`,
+`legacy` or `unreadable` in `git rev-parse --git-path gstack-ship-run`;
+[what ends a run](../../docs/ship-policy.md#what-ends-a-run)), and `rule` was given no
+`--owner-ref`. A run's own runner never rules on the findings it is stopped on. Exit 2.
+Nothing was written.
 
-**Fix.** On Capy the owner (a Captain) has no session on the lane's checkout, so the lane
-relays the ruling: `gstack-approvals rule --finding <fp> --head <stop head> --reason <why>
---words "<the owner's exact words>" --by "<the owner>" --owner-ref <thread code>:<message id
-or timestamp>`. The row, the receipt and the PR body's Ruled note line say it was relayed
-and from which message, so a reader can check the words against it. Otherwise record the
-ruling after the run stops.
+**Fix.** Relay the ruling with `--owner-ref`: `gstack-approvals rule --finding <fp>
+--head <stop head> --reason <why> --words "<exact words>" --by "<who ruled>"
+--owner-ref <thread code>:<message id or timestamp>`. On Capy, the owner and a
+Captain/controller are distinct roles ([captain.md](captain.md#roles)), and neither has a
+session on the lane's checkout: shipping past a genuine blocking finding (or anything
+outside delegated crew policy) is a cited owner approval, so `--words`, `--by` and
+`--owner-ref` cite the owner's message; a Captain/controller may rule under its own `--by`
+only where the repository's or crew's policy explicitly delegates that ruling, and still
+cites the ruling message via `--owner-ref` while a run is open. The row, the receipt and
+the PR body's Ruled note line say it was relayed and from which message (or `a private
+message` on non-private repos), so a reader can check the words against it. Once the run
+ends (`finish`, `gstack-skill-end`, `gstack-ship-budget close`, or `gstack-ship-run
+abandon` — note that `gstack-ship-receipt stop` leaves the record `stopped`, which still
+counts as open), `rule` accepts `--words` and any non-gstack `--by` without enforcing
+`--owner-ref`, though citing `--owner-ref` is still recommended/expected whenever relaying
+a cited owner approval to ship past a genuine blocker
+([ruled notes](../../docs/ship-policy.md#ruled-notes)).
 
 <a id="approval-record-secret"></a>
 ### `gstack-approvals: ... (APPROVAL_RECORD_SECRET)`
@@ -280,7 +296,7 @@ whose Plan line differs from the PR body's current line.
 **Meaning.** The play spec JSON misses one of the ten parts every ask to play or try a build carries (links, device and setup with its `target`, what it is, how to start with its numbered `steps`, controls, how long, what we want to learn, how to report back, known quirks, reply word), or a step writes on the owner's real setup with no `approved_write` naming his approval, or the spec has no `task` (one user task finished start to finish) or not exactly one link marked `"install": true` (the route the owner gets this build from), or a link, the setup, how to start, a step, the task or the target names the machine running the check (`localhost`, a `.localhost` name, `127.x.x.x`, `0.0.0.0`, `[::1]`, `host.docker.internal`), a local substitute for the delivered build, or a web build's `full_house` is missing, malformed, or names a state or waiver file that can't be read or parsed (paths are relative to the play spec). The line names each missing part and field. Exit 3. **Fix.** Fill them in ([first-use-check.md](../../docs/first-use-check.md#play-spec)); "none" is a fine value for known quirks and for a step's writes. Run a step that writes on a realistic copy, or get the owner's lettered approval for that write first. Point every link and step at the delivered build's own route: its deployed URL, its TestFlight or store invite, or its invite link.
 
 <a id="first-use-same-family"></a>
-### `gstack-first-use start|record|predict: ... (FIRST_USE_SAME_FAMILY)`
+### `gstack-first-use start|record|predict|visual-gate: ... (FIRST_USE_SAME_FAMILY)`
 
 **Meaning.** The check needs an agent from a different model family than the one that built the app. The builder and checker are the same family, a family could not be read from the model id, or `--by` on a result or prediction is not the run's checker family. Exit 3. **Fix.** Pass full `provider/model` ids from different families, and let only the checker record results.
 
@@ -297,7 +313,7 @@ whose Plan line differs from the PR body's current line.
 <a id="first-use-refused"></a>
 ### `gstack-first-use check|message: ... (FIRST_USE_REFUSED)`
 
-**Meaning.** The build has not cleared its first-use check, so `message` prints no try-it message and `check` prints no `FIRST_USE: pass` line. The detail lists every reason: `build_mismatch`, `source_changed` (the day-one rows or the owner's quotes changed), `source_missing`, `try_text_changed`, `step_<n>_not_played`, `step_<n>_broken`, `step_<n>_wrong`, `step_<n>_needs_lookup` (the step asks the owner for something an agent could look up or do), `step_<n>_thin` (only for a day-one action, which comes from the owner's words, or the one user task, which must finish start to finish), `step_<n>_evidence_stale`, `link_unchecked`, `link_down`, `link_stale` (over 15 minutes old), `no_predicted_score`, `record_unreadable`, and for a play spec with crowded screens `full_house_unchecked` (no layout receipt for this build and these frozen state and waiver files), `full_house_open` (cut-off or overlapping text at the declared limits) and `full_house_incomplete` (a state or viewport wasn't measured; the reason names its app-profile code). Exit 3. **Fix.** Fix the build or the step and replay it, rerun `links` right before sending, run `gstack-first-use layout --run <dir>` after fixing a crowded screen, or start a new run for a new build, changed day-one rows or changed quotes.
+**Meaning.** The build has not cleared its first-use check, so `message` prints no try-it message and `check` prints no `FIRST_USE: pass` line. The detail lists every reason: `build_mismatch`, `source_changed` (the day-one rows or the owner's quotes changed), `source_missing`, `try_text_changed`, `step_<n>_not_played`, `step_<n>_broken`, `step_<n>_wrong`, `step_<n>_needs_lookup` (the step asks the owner for something an agent could look up or do), `step_<n>_thin` (only for a day-one action, which comes from the owner's words, or the one user task, which must finish start to finish), `step_<n>_evidence_stale`, `link_unchecked`, `link_down`, `link_stale` (over 15 minutes old), `no_predicted_score`, `record_unreadable`, for a play spec with crowded screens `full_house_unchecked` (no layout receipt for this build and these frozen state and waiver files), `full_house_open` (cut-off or overlapping text at the declared limits) and `full_house_incomplete` (a state or viewport wasn't measured; the reason names its app-profile code), and on UI platforms (`ios`, `android`, `web`, `macos`) or opted-in `server` runs the pre-handoff visual & taste gate reasons `visual_gate_unchecked`, `visual_gate_stale_build`, `visual_gate_screenshots_missing`, `visual_gate_evidence_stale`, `visual_gate_benchmark_missing`, `visual_gate_same_family_judge`, `visual_gate_insufficient_judges`, `visual_gate_judge_failed`, `visual_gate_open_defects`, and `visual_gate_invalid`. Exit 3. **Fix.** Fix the build or the step and replay it, rerun `links` right before sending, run `gstack-first-use layout --run <dir>` after fixing a crowded screen, resolve open P0/P1 visual/layout/truncation/taste defects and record a clean `gstack-first-use visual-gate --run <dir>` receipt with target-form-factor screenshots, a real reference benchmark, and >=2 non-builder visual judge families, or start a new run for a new build, changed day-one rows or changed quotes.
 
 ## /gstack-ship token budget and fresh-context handoffs (gstack-ship-budget)
 
@@ -315,9 +331,16 @@ largest prefix that fits and prints `ADMIT: k of n (remaining=<roles>)`. `gstack
 after the run stopped. The cap admits work; it cannot stop a turn already running, so the
 overshoot is bounded by the misprojection of work admitted before the stop.
 
-**Fix.** The run ended status=incomplete with a resumable record. Raising the cap is the
-owner's call: run the printed `RECOVER:` line; its resume needs
-`--approved-by <who> --words "<their words>"`.
+**Fix.** The run ended status=incomplete with a resumable record. Before resuming or asking
+for a raise, audit what spend bought against existing receipts, prior findings (including
+triaged notes), CI status, and remaining commitments, and diagnose any underlying defect
+or waste first (deferring any fix that needs additional budget until authorized resume). Under a crew, routine in-scope engineering cap adjustments within crew share
+belong to the Captain (and crew share gaps go to the workflow/org orchestrator), never an
+owner picker; escalate to the owner only for an explicit owner-set cap or restriction,
+external spend, or another owner-only hold (or when running without a Captain). Run the
+printed `RECOVER:` line through the supported resume command with
+`--approved-by <who> --words "<their words>"` naming the authorizing Captain or owner (no
+self-approval or bypass).
 
 <a id="budget-reading-missing"></a>
 ### `gstack-ship-budget: ... (BUDGET_READING_MISSING)`
@@ -401,7 +424,7 @@ and actual value. Main moving alone keeps the merge base and never refuses. Exit
 wrote its return with status=refused.
 
 **Fix.** The parent reconciles the refusal and regenerates the handoff at the current tree
-(`gstack-ship-budget handoff ...`) or stops. The reconcile stops the run (`reason=child_refused`): every check refuses until a regenerated child reconciles complete or the owner runs `gstack-ship-budget resume`.
+(`gstack-ship-budget handoff ...`) or stops. The reconcile stops the run (`reason=child_refused`): every check refuses until a regenerated child reconciles complete or the authorizing Captain or owner runs `gstack-ship-budget resume`.
 
 ## Unattended runs and artifacts
 
@@ -1130,7 +1153,7 @@ removing files under a pattern, pass that run's `--docs-post <audit-id>-post.jso
 ([ship-policy.md](../../docs/ship-policy.md#review-exclude-paths), GST-1429). When the run audited twice (a re-audit after a base merge),
 pass the last audit's pair; its post snapshot must carry the earlier audit (`--carry <earlier -post.json>`, GST-1616), or the
 earlier audit's files stay in the selection and write refuses as before. An earlier audit that stopped before its post snapshot
-is carried with `--carry-stopped <its Prepare snapshot>` at the same HEAD instead (GST-3502). The last audit may have edited nothing: write still binds
+is carried with `--carry-stopped <its Prepare snapshot>` instead: at the same HEAD its edits are what changed between the two Prepare snapshots, and across clean first-parent base merges whose branch diff and patch-id are unchanged it records empty prior edits so attempt-2 recovery binds cleanly (#5358), while non-ancestor or rebased heads, extra branch commits, conflicted or edited merges, dirty Prepare working trees, or base changes affecting the branch diff still fail closed. The last audit may have edited nothing: write still binds
 through the audits it carries, ignores docs files only the merged base changed, and accepts a base policy that gained a pattern
 in that merge (GST-3260).
 
@@ -1289,8 +1312,10 @@ quarantined. Its reply moves to `<out>/quarantine/` (mode 0600), its findings
 leave `merged.jsonl`, and it never reaches the Red Team, the judge, the
 returned output or PR text. `verify` prints `FETCH_VIOLATION:` and refuses
 until the stage has rerun and swept clean. A test run's fixtures (a root
-carrying `.gstack-test-fixture`, or a repository whose remote resolves to a local
-path through `url.<base>.insteadOf`), the checkout's own native build output at a
+carrying `.gstack-test-fixture`, a repository whose remote resolves to a local
+path through `url.<base>.insteadOf`, or a repository whose remotes are strictly
+parsed `http://`/`https://`/`git://` loopback URLs on `127.0.0.1`, `localhost`
+or `[::1]`), the checkout's own native build output at a
 path its committed root `.gitignore` names exactly, and a byte-identical copy
 (size and SHA-256) of the runtime the sweep runs on print
 `FETCH_IGNORED:` and never count.
@@ -1519,7 +1544,7 @@ says which was which.
 **Fix.** Run the outside voice on a model from another family and pass its id
 with `--model`. Families recognized: anthropic, openai, google, xai, deepseek,
 qwen, zai, moonshot, meta, mistral, minimax. An id the table cannot classify
-is refused; name the model fully (`openai/gpt-6.2-astra`, not `astra`).
+is refused; name the model fully (`openai/gpt-6.3-astra`, not `astra`).
 
 <a id="spend-cap-exceeded"></a>
 ### `SPEND_CAP_EXCEEDED`
@@ -1945,7 +1970,7 @@ full `gstack-pregate --allow-repo-commands` before `verify`
 memory, an outside kill) and ended without an exit code, repo commands were not
 allowed, no runner is declared or detected, or the working tree changed while
 the check ran. `gstack-pregate verify` also refuses a record that is missing
-registered checks ("pregate.json holds checks=1 of 8 (missing: …)"): a
+registered checks ("pregate.json holds checks=1 of 9 (missing: …)"): a
 `--only` or `--stage preflight|tests` run with no record at the same head, tree,
 base and policy to keep the rest from
 ([docs/pregate.md](../../docs/pregate.md#same-tree-checks)). Incomplete is never pass and blocks publication. A tool missing from PATH, a
@@ -2162,7 +2187,7 @@ carries each obligation with its receipt.
 **Meaning.** An issue named by a `Fixes #N`/`Closes #N` trailer or `--issue N`
 could not be read through `gstack-issue-guard`.
 
-**Fix.** Check `gh auth status` and the number. Until it reads, the link is
+**Fix.** Check `gh auth status` (`glab auth status` on GitLab) and the number. Until it reads, the link is
 rendered as `Refs #N`, never `Fixes`.
 
 <a id="issue-lookup-failed"></a>
@@ -2176,9 +2201,11 @@ user-owned repository names one, so the owner's own open PRs stay in the
 `Related:` lines. The closure and reference lines are still printed; `--json`
 lists each failure under `unavailable`.
 
-**Fix.** Check `gh auth status`, pass `--repo <owner/repo>` when the remote
-is not a GitHub repository and `--author <login>` when `gh` runs as an app,
-then rerun. If it still fails, say in the handoff
+**Fix.** Check `gh auth status` (`glab auth status` on GitLab), pass `--host github|gitlab`
+when the remote host is not recognized, `--repo <owner/repo>` to name the repository
+and `--author <login>` when `gh` runs as an app, then rerun. On GitLab the `--ci-run`
+flake lookup and `Related:` auto-links are unsupported and always report this code
+(`--no-auto-links` omits the auto-links one). If it still fails, say in the handoff
 which lookup is missing; never present the body as complete.
 
 <a id="issue-links-missing"></a>
@@ -4128,6 +4155,21 @@ an event or a poll with a deadline. When the bound is the contract, add
 raise a bound to make a flake pass; find the timing cause, pin it with a test
 that fails on it, and fix that.
 
+<a id="pregate-diff-guard"></a>
+### `PREGATE_DIFF_GUARD`
+
+**Meaning.** The `diff-guard` preflight check found skipped or focused tests,
+deleted/emptied test files, stripped assertions, trivial tautology assertions,
+newly added lint/type suppression directives, or unwaived edits to guardrail
+files ([docs/pregate.md#diff-guard](../../docs/pregate.md#diff-guard)).
+
+**Fix.** Restore skipped/focused/empty tests and tautologies (use conditional
+guards such as `test.skipIf` or `pytest.mark.skipif`), fix the underlying
+lint/type issue or document an intentional suppression with a `diff-guard-ok:
+<reason>` comment (`>= 10` non-whitespace chars), or commit a `Diff-Guard-Reason:`
+/ `Guardrail-Change-Reason:` trailer for intentional test removal or guardrail
+changes.
+
 <a id="approval-classes-invalid"></a>
 ### `APPROVAL_CLASSES_INVALID`
 
@@ -4333,10 +4375,15 @@ fix-check because findings no owner had ruled on still held it open. Fix-checks
 and their grants were removed in GST-3562 part 4, so finish no longer prints this.
 
 **Fix.** Run /gstack-ship again on the current head. A blocker the review leaves
-open goes to the lane's Captain, who rules it a note with `gstack-approvals rule
---finding <fingerprint> --head <commit> --reason '<why>' --words '<owner's exact
-words>' --by '<owner>'` ([ship-policy.md](../../docs/ship-policy.md#ruled-notes)) or parks the
-PR. A stopped final review or native reader row lists each finding still waiting
+open goes to the lane's Captain to park or close via the approval record: an
+ordinary (non-gate) blocker takes a ruled note with
+`gstack-approvals rule --finding <fingerprint> --head <commit> --reason '<why>'
+--words '<exact words>' --by '<who ruled>' [--owner-ref <thread code>:<message id or timestamp>]`
+(relaying the owner's cited approval with `--owner-ref` for a genuine blocker or
+anything outside delegated crew policy, or ruling under the Captain's own `--by`
+only where crew policy delegates it; [ruled notes](../../docs/ship-policy.md#ruled-notes)),
+while a gate finding carrying a `gate_id` requires a gate disposition via
+`gstack-approvals gate` instead ([gate dispositions](../../docs/ship-policy.md#gate-dispositions)). A stopped final review or native reader row lists each finding still waiting
 for a ruling in its `gstack-review-read` reason, a `noted` CRITICAL included, so
 rule each listed fingerprint at the head it names.
 
@@ -4354,8 +4401,14 @@ their own path (an `open` gate finding makes the PR a draft) and are not
 counted here.
 
 **Fix.** Fix the finding, commit, and run /gstack-ship again on the new head; that
-run's Step 9 row records it `fixed`. If it should ship unfixed, take the stop
-to the owner: their ruled note (`gstack-approvals rule`) closes it. There are no
+run's Step 9 row records it `fixed`. If an ordinary (non-gate) blocker should ship unfixed, record a ruled note
+(`gstack-approvals rule`): relay the owner's cited approval with `--owner-ref`
+for a genuine blocker or anything outside delegated crew policy (enforced while
+a /gstack-ship run is open and expected even after it ends), or record under the
+Captain's own `--by` only where the repository's or crew's policy explicitly
+delegates that ruling ([ruled notes](../../docs/ship-policy.md#ruled-notes)).
+(Gate findings keep their own path via `gstack-approvals gate`,
+[gate dispositions](../../docs/ship-policy.md#gate-dispositions).) There are no
 fix-check grants (GST-3562 part 4). Never edit the review-log row or the loop file to
 drop the finding, and never write the receipt by hand
 ([ship-policy.md](../../docs/ship-policy.md#ship-receipt)).
@@ -4560,11 +4613,19 @@ final head; this stop then means that review found a blocker or a gate-class edi
 notes; a fix applied after it, even below the floor, stops for the lane's
 Captain (GST-3562 A).
 
-**Fix.** The lane's Captain decides: ship with the open notes listed, park, or
-keep the fix and run /gstack-ship again for one more read-only full review of the final
-head. There are no round grants (GST-3562 part 4): the Captain rules a blocker a
-note with `gstack-approvals rule`, or the PR parks. This is not an owner ask
-([review-policy.md](../../docs/review-policy.md#rounds-per-pull-request)).
+**Fix.** The lane's Captain decides whether to park, keep the fix and run
+/gstack-ship again for one more read-only full review of the final head, or ship
+with the open notes listed. There are no round grants (GST-3562 part 4), so this
+never triggers an owner ask for another review round
+([review-policy.md](../../docs/review-policy.md#rounds-per-pull-request)). An open non-gate blocking finding still needs a ruled note via
+`gstack-approvals rule` to ship (a gate finding carrying a `gate_id` is never
+closed by `rule` and requires `gstack-approvals gate` with the owner's words,
+[gate dispositions](../../docs/ship-policy.md#gate-dispositions)): the Captain
+may record a ruled note directly only where the repository's or crew's policy
+explicitly delegates that ruling, while shipping past a genuine blocker (or
+anything touching owner-only boundaries) requires a cited owner approval relayed
+with `--words`, `--by` and `--owner-ref`
+([ruled notes](../../docs/ship-policy.md#ruled-notes), [captain.md](captain.md#roles)).
 
 <a id="stop-unbound"></a>
 ### `STOP_UNBOUND`
@@ -5365,6 +5426,80 @@ Nothing is checked until it is fixed.
 **Fix.** Fix the field ([the manifest](../../docs/vendored-code.md#the-manifest)), usually
 by rerunning the build that writes it.
 
+## Deterministic built artifacts (gstack-built-verify)
+
+<a id="built-mismatch"></a>
+### `BUILT_MISMATCH`
+
+**Meaning.** A committed artifact declared in the base branch's `review_built`
+does not hash byte-for-byte to an isolated rebuild from its declared inputs, or
+the artifact, manifest, or an input has uncommitted working-tree changes. The
+artifact stays in review.
+
+**Fix.** Rebuild the artifact from its declared inputs, commit all changes, and
+rerun `gstack-built-verify --base <base> --allow-repo-commands`.
+
+<a id="built-absent-local"></a>
+### `BUILT_ABSENT_LOCAL`
+
+**Meaning.** The declared artifact or its declared `manifest` is missing from
+the commit being checked.
+
+**Fix.** Commit the missing artifact or manifest, or update `review_built` on
+the base branch as its own PR.
+
+<a id="built-absent-rebuilt"></a>
+### `BUILT_ABSENT_REBUILT`
+
+**Meaning.** The base-declared `review_built` command exited 0 without writing
+the declared artifact inside the isolated staging directory.
+
+**Fix.** Verify the base-declared command and `inputs` reproduce the artifact at
+its exact repo-relative path inside a clean directory.
+
+<a id="built-absent-inputs"></a>
+### `BUILT_ABSENT_INPUTS`
+
+**Meaning.** One or more paths declared in `review_built.targets[].inputs` did
+not match any committed file at the checked commit.
+
+**Fix.** Restore the missing input or update `review_built` on the base branch
+as its own PR.
+
+<a id="built-mode"></a>
+### `BUILT_MODE`
+
+**Meaning.** A `review_built` artifact, manifest, input, or rebuilt output is a
+symlink, submodule, executable, or resolves outside the staging directory. Only
+plain files (mode `100644`) count as verified built outputs.
+
+**Fix.** Commit the artifact and manifest as plain `100644` files and keep
+symlinks out of declared inputs and build outputs.
+
+<a id="built-failed"></a>
+### `BUILT_FAILED`
+
+**Meaning.** The base-declared `review_built` command exited non-zero or timed
+out inside isolated staging. The artifact stays in review.
+
+**Fix.** Inspect the failure detail, confirm the command runs cleanly with no
+ambient credentials using only the declared inputs, and rerun
+`gstack-built-verify --base <base> --allow-repo-commands`.
+
+<a id="built-not-cached"></a>
+### `BUILT_NOT_CACHED`
+
+**Meaning.** No verified cache entry exists for this `(artifactBlobSha,
+inputsTreeSha, policySha, runtimeVersion)` tuple. Offline callers never run
+repo build commands, so the artifact stays in review.
+
+**Fix.** Run `gstack-built-verify --base <base> [--head <rev>] --allow-repo-commands`
+(or pass `--allow-repo-commands` to `gstack-review-plan` or `gstack-ship-queue land`)
+on this machine first. Warm the cache *before* `gstack-review-plan` /
+`gstack-review-dispatch` (not after a review that kept the artifact); warming
+after review changes the selection digest and requires rerunning review against
+the warmed selection.
+
 ## gstack-decision-trail and gstack-worktree-audit
 
 <a id="decision-trail-start-required"></a>
@@ -5448,3 +5583,13 @@ These codes come from `scripts/ubicloud/ubi-runner.sh` (GST-1220). `RECOVERED`, 
 ### `UBI_ATTACH_UNKNOWN`
 
 **Meaning.** A rerun of `run` found a run record whose VM the Ubicloud API could not check (an answer other than 200 or 404), so it refused to start a second VM that would leave the first one billing. Nothing was created. **Fix.** Rerun once the API answers.
+
+<a id="receipt-review-incomplete"></a>
+### `RECEIPT_REVIEW_INCOMPLETE`
+
+**Meaning.** One or more mandatory review stages (such as security, red-team, targeted, or voices) are incomplete on the current tree. Bound functional or correctness stages stay valid for that exact tree, but the overall review remains explicitly `INCOMPLETE` and `gstack-ship-receipt write` refuses to emit a substitute receipt. **Fix.** Inspect unresolved stages with `gstack-review-dispatch stage-status --ledger <ledger> --manifest <manifest>`, resume only each unresolved stage on the exact unchanged tree with `gstack-review-dispatch resume --manifest <manifest> --reader <reader>`, collect and judge its output, verify clean, then rerun `gstack-ship-receipt write`.
+
+<a id="stage-resume-stale-tree"></a>
+### `STAGE_RESUME_STALE_TREE`
+
+**Meaning.** `HEAD^{tree}` changed or tracked working-tree edits exist since prior review stages were bound. Previously bound functional or security stages carry zero stale credit across tree edits, so single-stage resume and receipt writing fail closed. **Fix.** Commit or revert tracked working-tree changes and start a fresh review pass on the current committed tree.

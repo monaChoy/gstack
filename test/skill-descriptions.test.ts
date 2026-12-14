@@ -162,6 +162,20 @@ describe('contract-done-means renderer', () => {
     expect(out).toContain('- ' + BT + 'adversarial-pass' + BT + ': an Agent dispatch for the adversarial pass, its prompt including "defensive-security and chaos engineer".');
   });
 
+  test('a contract with an inline single-pass limit says so on the specialists line, which the dispatch line below spells out', () => {
+    const specialists = { id: 'specialists-dispatched', kind: 'selected_specialists_dispatched', marker: 'Dispatching N specialists:', large_diff: { marker: 'DIFF_LINES: N', over: 200, names: ['cross-cutting'] } };
+    const audit = { id: 'edge-case-audit', kind: 'agent_dispatch', match: 'defensive-security and chaos engineer', inline_under: { marker: 'PROD_DIFF_LINES: N', under: 100, total_marker: 'DIFF_LINES: N', total_under: 500 } };
+    const render = (items: unknown[]) => renderDoneMeans(parseSkillContract({ version: 1, items }, 'fixture/SKILL.md.tmpl'), HOST_PATHS.claude.binDir, true);
+    const selection = 'the specialist selection printed (' + BT + 'Dispatching N specialists:' + BT + ' ...)';
+    const inline = render([specialists, audit]);
+    expect(inline).toContain('- ' + BT + 'specialists-dispatched' + BT + ': unless inline (below), ' + selection);
+    expect(inline).toContain('plus ' + BT + 'cross-cutting' + BT + ' when ' + BT + 'DIFF_LINES: N' + BT + ' > 200.');
+    expect(inline).toContain('(or inline single-pass when low-risk and ' + BT + 'PROD_DIFF_LINES: N' + BT + ' < 100, ' + BT + 'DIFF_LINES: N' + BT + ' < 500).');
+    expect(render([audit, specialists])).toContain('- ' + BT + 'specialists-dispatched' + BT + ': ' + selection);
+    expect(render([specialists, { ...audit, inline_under: undefined }])).toContain('- ' + BT + 'specialists-dispatched' + BT + ': ' + selection);
+    expect(readFileSync(join(ROOT, 'review', 'SKILL.md'), 'utf8')).toContain('- ' + BT + 'specialists-dispatched' + BT + ': 0 specialists by default; on ' + BT + '--army' + BT + '/' + BT + '--deep' + BT + ', print ' + BT + 'Dispatching N specialists:' + BT + ' and dispatch one Agent per named specialist.');
+  });
+
   test('points to check and waive in the routing-and-contracts doc, never the off switch', () => {
     expect(out).toContain(BT + HOST_PATHS.claude.binDir + '/gstack-skill-contract check' + BT);
     expect(out).toContain(BT + HOST_PATHS.claude.binDir + '/gstack-skill-contract waive <item> --reason "<why>"' + BT);
@@ -228,8 +242,8 @@ describe('contract-done-means renderer', () => {
     expect(ids('claude')).toEqual(['specialists-dispatched', 'edge-case-audit', 'outside-voice', 'review-report']);
     expect(ids('codex')).toEqual(['edge-case-audit', 'review-report']);
     expect(ids('hermes')).toEqual(['review-report']);
-    expect(render('codex')).toContain('- ' + BT + 'edge-case-audit' + BT + ': a ' + BT + 'spawn_agent' + BT + ' (' + BT + 'task_name: edge-case-audit' + BT + ', ' + BT + 'fork_turns: "none"' + BT + '), its prompt including "defensive-security and chaos engineer" (or inline single-pass when low-risk and ' + BT + 'PROD_DIFF_LINES: N' + BT + ' < 100, ' + BT + 'DIFF_LINES: N' + BT + ' < 500).');
-    expect(render('claude')).toContain('- ' + BT + 'edge-case-audit' + BT + ': an Agent dispatch for the edge case audit, its prompt including "defensive-security and chaos engineer" (or inline single-pass when low-risk and ' + BT + 'PROD_DIFF_LINES: N' + BT + ' < 100, ' + BT + 'DIFF_LINES: N' + BT + ' < 500).');
+    expect(render('codex')).toContain('- ' + BT + 'edge-case-audit' + BT + ': inline ' + BT + 'EDGE-CASE AUDIT (inline):' + BT + ' by default, or a ' + BT + 'spawn_agent' + BT + ' (' + BT + 'task_name: edge-case-audit' + BT + ', ' + BT + 'fork_turns: "none"' + BT + '), its prompt including "defensive-security and chaos engineer" on ' + BT + '--army' + BT + '/' + BT + '--deep' + BT + '.');
+    expect(render('claude')).toContain('- ' + BT + 'edge-case-audit' + BT + ': inline ' + BT + 'EDGE-CASE AUDIT (inline):' + BT + ' by default, or an Agent dispatch for the edge case audit, its prompt including "defensive-security and chaos engineer" on ' + BT + '--army' + BT + '/' + BT + '--deep' + BT + '.');
     expect(renderDoneMeans({ version: 1, items: [] }, HOST_PATHS.claude.binDir)).toBe('');
   });
 

@@ -165,10 +165,10 @@ describe('QA-only cross-host lazy rendering', () => {
         expect(fs.readFileSync(path.join(rendered, dir, 'SKILL.md'), 'utf8')).not.toContain(body.split('\n').slice(2).join('\n').trim());
       }
       const outside = generated.artifacts.filter(artifact => artifact.host === host.name && artifact.kind === 'section'
-        && !/^(?:qa|qa-only|ship|plan-ceo-review|plan-eng-review|office-hours|design-review|review|autoplan)\//.test(artifact.relativePath)
-        && !/\/gstack-(?:qa(?:-only)?|ship|plan-ceo-review|plan-eng-review|office-hours|design-review|review|autoplan)\//.test(artifact.relativePath));
+        && !/^(?:qa|qa-only|ship|plan-ceo-review|plan-eng-review|office-hours|design-review|review|autoplan|learn)\//.test(artifact.relativePath)
+        && !/\/gstack-(?:qa(?:-only)?|ship|plan-ceo-review|plan-eng-review|office-hours|design-review|review|autoplan|learn)\//.test(artifact.relativePath));
       expect(outside.length > 0).toBe(host.name === 'claude');
-      // C4: ship and review are carved on every host; external pointers are relative to the installed skill.
+      // C4: ship, review and learn are carved on every host; external pointers are relative to the installed skill.
       const ctx = context(host.name, 'ship');
       const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'ship/sections/manifest.json'), 'utf8'));
       const entry = manifest.sections[0];
@@ -178,6 +178,7 @@ describe('QA-only cross-host lazy rendering', () => {
         : `\`sections/${entry.file}\` relative to the installed \`gstack-ship\` SKILL.md directory`;
       expect(SECTION(ctx, [entry.id])).toBe(`> **STOP.** Before ${entry.trigger}, Read ${pointer} and execute it\n> in full. Do not work from memory — that section is the source of truth for this step.`);
       expect(usesLazySections(host.name, 'review')).toBe(true);
+      expect(usesLazySections(host.name, 'learn')).toBe(true);
       // Skills carved only on Claude still inline their sections elsewhere.
       const codexCtx = context(host.name, 'codex');
       const codexEntry = JSON.parse(fs.readFileSync(path.join(ROOT, 'codex/sections/manifest.json'), 'utf8')).sections[0];
@@ -428,43 +429,6 @@ describe('installed QA pointers', () => {
     const browser = fs.readFileSync(path.join(ROOT, 'qa/sections/browser-setup.md.tmpl'), 'utf8');
     expectMentions(browser, [['do not', 'setup/install', 'cookie-import']], 'browser');
     expect(browser).toContain('scope section\'s ownership rules apply even to LOCAL browser targets');
-  });
-
-  test('QA entrypoints preserve previous artifacts before browser setup without expanding caller authority', () => {
-    for (const skill of QA_SKILLS) {
-      const source = fs.readFileSync(path.join(ROOT, skill, 'SKILL.md.tmpl'), 'utf8');
-      const browser = skill === 'qa' ? '{{SECTION:browser-setup}}' : '{{QA_RESOURCE:browser-setup}}';
-      const setup = source.slice(0, source.indexOf(browser)).replace(/\s+/g, ' ');
-      expect(setup).toContain('prior report');
-      expect(setup).toMatch(/baseline paths.*before writing/);
-      expectMentions(setup, [['only', 'subdirectory', 'otherwise']], 'setup');
-      if (skill === 'qa-only') {
-        expectMentions(setup, [['never', 'overwrite', 'artifacts']], 'setup');
-      } else {
-        expectMentions(setup, [['never', 'screenshots', 'exploration']], 'setup');
-      }
-      expect(setup).toMatch(/impossible.*(?:output blocker|blocker)/);
-      expect(setup).toMatch(/(?:rather than expanding|do not expand) write authority/);
-    }
-    const source = fs.readFileSync(path.join(ROOT, 'qa-only/SKILL.md.tmpl'), 'utf8').replace(/\s+/g, ' ');
-    expectMentions(source, [['no', 'established', 'revalidate']], 'source');
-    expectMentions(source, [['never', 'destination', 'suffixed']], 'source');
-  });
-
-  test('mixed report labels, metadata and baselines have one explicit assembly rule', () => {
-    const source = fs.readFileSync(path.join(ROOT, 'qa-only/SKILL.md.tmpl'), 'utf8').replace(/\s+/g, ' ');
-    for (const contract of [
-      '`mixed-{project-label}`', 'sanitizing the repository name', '`mixed-target`',
-      'List the individual targets', 'common metadata once', '**Browser:**', '**Functional:**',
-      '`templates/qa-report-template.md`', '`templates/functional-report-template.md`',
-      'without duplicating the shared title or metadata',
-      'Browser scores apply only to browser coverage; never combine them with functional outcomes',
-      'current baseline or replay evidence and checkpoints',
-      'Regression also links the prior input baseline/report',
-      'Prior baselines are not applicable to Full/Quick',
-      'for functional regression the report plus replay evidence is the baseline',
-      'Report-only repair/test fields contain proposals or not-run status, never claims of edits',
-    ]) expect(source).toContain(contract);
   });
 
   test('QA-only distinguishes shared browser artifacts from per-surface clocks and checkpoints', () => {

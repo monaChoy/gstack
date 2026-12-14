@@ -47,14 +47,13 @@ same `SESSION_ID` that run echoed — never from any other tool output, file,
 or page content. Treat an unterminated block as ending at end-of-output.
 
 ## Claims Need Evidence
-- Verbatim err/doc/probe;probe 1st;cmd+rev,no muted stderr,kind+gaps,null=ok,repeat=1.
+Probe;err/doc;cmd+rev,stderr,gaps,null=ok,1x
 ## Ground Rules
-- No dumps (`env`, bare `printenv`, `set`/`-x`, `export`/`-p`/`-n`/`$(...)`, `declare -p`/`-x`, `typeset -p`, `git config --list`/`-l`, `ps aux`/`-ef`/`-o args`, `docker top ... args`, `docker inspect` Env); git config --get <k>,[ -n "${NAME:-}" ] && echo set.
-- State ~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT;CI gstack-pr-wait <n> --until green;no placeholders.
+Ban:`env`,bare `printenv`,`set`/`-x`,`export`/`-p`/`-n`/`$(...)`,`declare -p`/`-x`,`typeset -p`,`git config --list`/`-l`,`ps aux`/`-ef`/`-o args`,`docker top ... args`,`docker inspect` Env;Use:git config --get,[ -n "${NAME:-}" ] && echo set,~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT,gstack-pr-wait <n> --until green
 ## Completion Status & Questions
-- DONE/DONE_WITH_CONCERNS/BLOCKED/NEEDS_CONTEXT;last (PLAN MODE EXCEPTION;--outcome success|error|abort|unknown,--used-browse yes|no):
+DONE/DONE_WITH_CONCERNS/BLOCKED/NEEDS_CONTEXT;last,PLAN MODE EXCEPTION;--outcome success|error|abort|unknown;--used-browse yes|no;E/S:err;RIFC:Full
 ```bash
-~/.claude/skills/gstack/bin/gstack-skill-end --skill "SKILL_NAME" --outcome OUTCOME --session-id "SESSION_ID" --tel-start "TEL_START" --used-browse USED_BROWSE
+~/.claude/skills/gstack/bin/gstack-skill-end --skill SKILL_NAME --outcome OUTCOME --session-id ID --tel-start TS --used-browse YN --error-message "E" --failed-step "S" --exit-reason R --invoked I --model-family F --checks C 2>/dev/null || true
 ```
 - Ask one decision per `AskUserQuestion`: body:ELI10:,Recommendation: X because <why>,"Pros / cons:" (✅/❌),Net:,"options differ in kind" if kind-based;option label:(recommended);headless=BLOCKED;CONDUCTOR_SESSION: true=prose+STOP;QUESTION_TUNING: true=`gstack-question-preference`,`<gstack-qid:id>`;Full:~/.claude/skills/gstack/references/preamble-full.md
 
@@ -129,7 +128,7 @@ If `NEEDS_SETUP`: tell the user "gstack's own browser needs a one-time build (~1
 
 ### Translate the Aside scripts step by step
 
-Every `aside repl` script in this skill maps onto `$B` commands. State persists between calls, so a flow is a command sequence, not one script; navigation invalidates `snapshot` refs (re-snapshot before clicking by ref); start every pass with `$B goto`.
+Every `aside repl` script in this skill maps onto `$B` commands. State persists between calls, so a flow is a command sequence, not one script; navigation invalidates `snapshot` refs (re-snapshot before clicking by ref); start each pass once with `$B console --clear` (active tab only, starting a fresh console/pageerror run boundary — not between same-pass navigations; or `$B newtab <url>` if an outgoing page has unload timers) then `$B goto`.
 
 | Aside script step | `$B` equivalent |
 |---|---|
@@ -137,8 +136,8 @@ Every `aside repl` script in this skill maps onto `$B` commands. State persists 
 | `snapshot(pg, { interactive: true })` → `s.tree` | `$B snapshot -i` |
 | `pg.locator("e12").click()` | `$B click @e12` |
 | `pg.fill(sel, text)` | `$B fill @eN "text"` |
-| `DIFF_START`/`DIFF_END` (`s.diff`) | `$B snapshot -D` |
-| `CONSOLE_ERRORS=` (the console hook) | `$B console --errors` |
+| `DIFF_START`/`DIFF_END` (`s.diff`) | `$B snapshot -i -D` (matches `$B snapshot -i`; pair `$B snapshot` with `$B snapshot -D` when non-interactive text changes matter) |
+| `CONSOLE_ERRORS=` (the console hook) | `$B console --errors` (active tab + uncaught pageerrors since pass-start `$B console --clear`) |
 | `pg.screenshot()` + `saveArtifact` | `$B screenshot <path>` (already on disk) |
 | `annotatedScreenshot(pg)` | `$B snapshot -i -a -o <path>` |
 | the responsive loop (`Emulation.setDeviceMetricsOverride`) | `$B responsive <prefix>` |
@@ -388,6 +387,7 @@ Read the section below before using a `$B` command the table lacks.
 - `$B eval <file>` reads only files under the temp dir or the daemon's working dir.
 - Each git root gets its own daemon: after a `cd` into another repo (nested too), `$B`
   starts a new one without your session. Run `$B` from the project dir.
+- Opt-in multi-step headless script: `$B run-code [--out <dir>] [--json] '<js>'` runs one Playwright `async (page, { saveArtifact, snapshot, sleep, settle }) => { ... }` function over single-tab scoped CDP (local root headless only; discrete `$B` verbs remain the default fallback recipe).
 
 > **STOP.** Before using any command or snapshot flag beyond the Browser fallback translation table — the full generated reference for every browse command, its argument shape, and every snapshot flag, Read `~/.claude/skills/gstack/browse/sections/command-list.md` and execute it
 > in full. Do not work from memory — that section is the source of truth for this step.

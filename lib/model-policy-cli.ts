@@ -22,12 +22,13 @@ import {
 } from './model-policy';
 import {
   classifyEscalation,
+  classifyModel,
   detectAvailableProviders,
   ESCALATION_AUDIT_BUDGET_USD,
   ESCALATION_CAP_MAX_USD,
   ESCALATION_CAP_MIN_USD,
   MAX_ESCALATION_HOPS,
-  normalizeProviderName,
+  normalizeBuilderProviderName,
   parseEscalationJson,
   parseProvidersList,
   readGitDiffPaths,
@@ -36,7 +37,7 @@ import {
   type EscalationInput,
 } from './model-escalation';
 import { readConfigKey, type StateRootEnv } from './state-root';
-import { AgentModelError, renderAgentModel, resolveAgentModel, type AgentModelSelection } from './agent-model';
+import { AgentModelError, renderAgentModel, renderUxDesignModel, resolveAgentModel, resolveUxDesignModel, type AgentModelSelection, type UxDesignModelSelection } from './agent-model';
 
 export interface ModelsCliResult {
   code: 0 | 1 | 2;
@@ -56,6 +57,7 @@ export const MODELS_HELP = `Usage:
   gstack-models resolve --role implementation [--provider anthropic|openai] [--json]
   gstack-models resolve --role eval-arms [--provider anthropic|google|openai] [--json]
   gstack-models resolve --role agent [--request <model>] [--json]
+  gstack-models resolve --role ux_design|design [--request <model>] [--json]
   gstack-models resolve --role escalation [--providers <list>] [--json]
   gstack-models classify [options]
   gstack-models --help
@@ -85,27 +87,42 @@ Roles:
                   Google arm stays on gemini-4-neon unless model_<tier>_openai
                   is explicitly pinned or --provider openai is passed.
                   Pricing per arm comes from lib/pricing.ts via gstack-eval-plan arms.
-  agent           The model you want gstack's working agents (lanes, subagents,
-                  reviewers) to run on: your preference, not a gstack policy.
-                  Precedence: --request (one job, never saved), then agent_model
-                  in config.yaml (this machine), then agent_model in the file
-                  GSTACK_PREFERENCES_FILE names (on Capy, preferences.yaml in
-                  the gstack skill folder), then host (keep the agent's own
-                  model). Values: host, a family (opus, fable, sonnet, haiku,
-                  astra, sol, luna, terra, neon, carbon) or <provider>/<model>.
-                  A cross-family outside voice and a model under test in an eval
-                  ignore it.
+  agent           Default builder model for working agents (lanes, subagents,
+                  backend, infrastructure, OAuth, stream proxies, VPNs, computer
+                  vision/data pipelines, push notifications, tests, and plumbing):
+                  your preference, not a gstack policy (e.g. google/gemini-4-neon
+                  xhigh). Precedence: --request (one job, never saved), then
+                  agent_model in config.yaml (this machine), then agent_model in
+                  GSTACK_PREFERENCES_FILE (on Capy, preferences.yaml in the
+                  gstack skill folder), then host (keep the agent's own model).
+                  Values: host, a family (opus, fable, sonnet, haiku, astra, sol,
+                  luna, terra, neon, particle) or <provider>/<model>. A cross-family
+                  outside voice and a model under test in an eval ignore it.
+  ux_design       (alias: design) Optional preference strictly for UX, UI, and
+                  design views/components (specs, mockups, UI builds, design
+                  polish, plus bounded hard/security escalation legs; e.g.
+                  anthropic/claude-fable-5-2). Backend, infrastructure, OAuth,
+                  stream proxies, VPNs, computer vision/data pipelines, push
+                  notifications, tests, and plumbing MUST stay on agent_model
+                  (e.g. google/gemini-4-neon xhigh). Precedence: --request (one
+                  job, never saved), then ux_design_model in config.yaml (this
+                  machine), then ux_design_model in GSTACK_PREFERENCES_FILE
+                  (preferences.yaml), then falls back to agent_model (or host
+                  when both are unset). Reports cross-family reviewer
+                  families/models that exclude the authoring model's provider
+                  family (never same-family review).
   escalation      Deterministic model routing for hard, broken or mission-critical
                   work. Respects auto_escalate (default off) and provider fallback;
                   keeps gemini-4-carbon strictly in read-only audits.
 
 Classify (zero-LLM-token deterministic JSON on stdout):
-  gstack-models classify [--paths <a,b>] [--path <p>] [--git-diff [--base <ref>]]
+  gstack-models classify --model <id> [--json]
+  gstack-models classify [--model <id>] [--paths <a,b>] [--path <p>] [--git-diff [--base <ref>]]
     [--tag <t>] [--tags <a,b>] [--red-main] [--prod] [--p0]
     [--ci-failures <n>] [--review-bounces <n>] [--first-use-failures <n>]
     [--tokens <n>|--tokens-m <n>] [--hours <n>] [--green-repro]
     [--hops <n>] [--cap-usd <25..100>] [--providers <list>]
-    [--eval-subject] [--input <path|->] [--json]
+    [--builder-provider <p>] [--eval-subject] [--input <path|->] [--json]
 
 Settings (gstack-config set|unset <key>):
   plan_review_tier       frontier | smart | host   (default frontier)
@@ -278,9 +295,11 @@ function renderList(config: ModelPolicyConfig, selections: ModelSelection[], env
     ...renderSelections('implementation', config, selections),
     `auto-escalation: ${config.autoEscalate.value} (${config.autoEscalate.origin === 'config' ? `auto_escalate in ${config.path}` : 'default; set auto_escalate'}) - classify with gstack-models classify`,
     '',
-    `codex effort: ${effort.value ?? 'each gate\'s default'} (${effort.source === 'env' ? 'GSTACK_CODEX_EFFORT' : effort.source === 'config' ? `codex_effort in ${config.path}` : 'default; set codex_effort'})${effort.valid ? '' : ` - invalid; Codex calls stop before sending. Use ${CODEX_EFFORT_LEVELS.join(', ')}`}; /spec keeps medium`,
+    `codex effort: ${effort.value ?? 'each gate\'s default'} (${effort.source === 'env' ? 'GSTACK_CODEX_EFFORT' : effort.source === 'config' ? `codex_effort in ${config.path}` : 'default; set codex_effort'})${effort.valid ? '' : effort.value === 'persistent' ? ` - unsupported for read-only outside reviews (Persistent mode is session-only via '/model --reasoning=persistent' in interactive Codex TUI); Codex calls stop before sending. Use ${CODEX_EFFORT_LEVELS.join(', ')}` : ` - invalid; Codex calls stop before sending. Use ${CODEX_EFFORT_LEVELS.join(', ')}`}; /spec keeps medium`,
     '',
     ...agentLines(env, platform),
+    '',
+    ...uxDesignLines(env, platform),
     '',
     `catalog v${MODEL_CATALOG_VERSION} (sha256 ${modelCatalogSha256().slice(0, 12)})`,
   ];
@@ -351,6 +370,37 @@ function agentResult(env: StateRootEnv, platform: NodeJS.Platform, request: stri
   return json
     ? { code: 0, stdout: `${JSON.stringify({ schemaVersion: 1, command: 'resolve', ok: true, offline: true, note: OFFLINE_NOTE, agent, errors: [] }, null, 2)}\n`, stderr: '' }
     : { code: 0, stdout: [...renderAgentModel(agent), `(${OFFLINE_NOTE})`].join('\n') + '\n', stderr: '' };
+}
+
+function uxDesignOrError(env: StateRootEnv, platform?: NodeJS.Platform, request?: string): UxDesignModelSelection | { error: ReturnType<AgentModelError['toJSON']> } {
+  try {
+    return resolveUxDesignModel({ env, platform, request });
+  } catch (error) {
+    if (!(error instanceof AgentModelError)) throw error;
+    return { error: error.toJSON() };
+  }
+}
+
+function renderUxDesignError(error: ReturnType<AgentModelError['toJSON']>): string[] {
+  return [`ux_design: ${error.problem}`, `  cause: ${error.cause}`, ...error.repair.map(step => `  fix: ${step}`), `  docs: ${error.docs}`];
+}
+
+/** The ux_design block of `list`: a bad ux_design_model is reported here and never fails the other roles. */
+function uxDesignLines(env: StateRootEnv, platform: NodeJS.Platform): string[] {
+  const uxDesign = uxDesignOrError(env, platform);
+  return 'error' in uxDesign ? renderUxDesignError(uxDesign.error) : renderUxDesignModel(uxDesign);
+}
+
+function uxDesignResult(env: StateRootEnv, platform: NodeJS.Platform, request: string | undefined, json: boolean): ModelsCliResult {
+  const uxDesign = uxDesignOrError(env, platform, request);
+  if ('error' in uxDesign) {
+    return json
+      ? { code: 1, stdout: `${JSON.stringify({ schemaVersion: 1, command: 'resolve', ok: false, offline: true, note: OFFLINE_NOTE, ux_design: null, errors: [uxDesign.error] }, null, 2)}\n`, stderr: '' }
+      : { code: 1, stdout: '', stderr: renderUxDesignError(uxDesign.error).map(l => `gstack-models: ${l.trimStart()}`).join('\n') + '\n' };
+  }
+  return json
+    ? { code: 0, stdout: `${JSON.stringify({ schemaVersion: 1, command: 'resolve', ok: true, offline: true, note: OFFLINE_NOTE, ux_design: uxDesign, errors: [] }, null, 2)}\n`, stderr: '' }
+    : { code: 0, stdout: [...renderUxDesignModel(uxDesign), `(${OFFLINE_NOTE})`].join('\n') + '\n', stderr: '' };
 }
 
 function parseNonNegativeInt(raw: string, flag: string): { value: number } | { error: string } {
@@ -424,6 +474,7 @@ function escalationRoleResult(
 
 interface ParsedClassifyArgs {
   jsonFlag: boolean;
+  modelArg?: string;
   paths: string[];
   tags: string[];
   useGitDiff: boolean;
@@ -435,6 +486,7 @@ interface ParsedClassifyArgs {
 function parseClassifyArgs(args: string[]): ParsedClassifyArgs | ModelsCliResult {
   const jsonFlag = args.includes('--json');
   const rest = [...args];
+  let modelArg: string | undefined;
   const paths: string[] = [];
   const tags: string[] = [];
   let useGitDiff = false;
@@ -459,6 +511,7 @@ function parseClassifyArgs(args: string[]): ParsedClassifyArgs | ModelsCliResult
     if (arg === '--green-repro') { cliOverrides.greenRepro = true; continue; }
     if (arg === '--no-green-repro') { cliOverrides.greenRepro = false; continue; }
     if (arg === '--eval-subject') { cliOverrides.evalSubject = true; continue; }
+    if (!arg.startsWith('-')) return usage(`unknown argument '${arg}' for classify`, jsonFlag);
 
     const eq = arg.indexOf('=');
     const name = eq >= 0 ? arg.slice(0, eq) : arg;
@@ -521,10 +574,15 @@ function parseClassifyArgs(args: string[]): ParsedClassifyArgs | ModelsCliResult
       const parsed = parseProvidersList(value);
       if (!parsed || parsed.length === 0) return usage(`unknown providers '${value}': use anthropic, openai, google`, jsonFlag);
       cliOverrides.providers = parsed;
+    } else if (name === '--model') {
+      if (modelArg !== undefined) return usage('--model given twice', jsonFlag);
+      if (value === null || value.startsWith('-')) return usage('--model needs a value', jsonFlag);
+      if (/[\x00-\x1f\x7f\s]/.test(value)) return usage(`invalid model id '${value}'`, jsonFlag);
+      modelArg = value;
     } else if (name === '--builder-provider') {
       if (value === null) return usage('--builder-provider needs a value', jsonFlag);
-      const parsed = normalizeProviderName(value);
-      if (!parsed) return usage(`unknown builder provider '${value}': use anthropic, openai, or google`, jsonFlag);
+      const parsed = normalizeBuilderProviderName(value);
+      if (!parsed) return usage(`unknown builder provider '${value}': use anthropic, openai, google, particle, or deepseek`, jsonFlag);
       cliOverrides.builderProvider = parsed;
     } else if (name === '--input') {
       if (value === null) return usage('--input needs a path or -', jsonFlag);
@@ -533,13 +591,22 @@ function parseClassifyArgs(args: string[]): ParsedClassifyArgs | ModelsCliResult
       return usage(`unknown argument '${arg}' for classify`, jsonFlag);
     }
   }
-  return { jsonFlag, paths, tags, useGitDiff, gitBase, inputFile, cliOverrides };
+  return { jsonFlag, modelArg, paths, tags, useGitDiff, gitBase, inputFile, cliOverrides };
 }
 
 function runClassify(args: string[], env: StateRootEnv, platform: NodeJS.Platform, cwd: string): ModelsCliResult {
   const parsed = parseClassifyArgs(args);
   if ('code' in parsed) return parsed;
-  const { jsonFlag, paths, tags, useGitDiff, gitBase, inputFile, cliOverrides } = parsed;
+  const { jsonFlag, modelArg, paths, tags, useGitDiff, gitBase, inputFile, cliOverrides } = parsed;
+
+  const hasEscalationArgs = paths.length > 0
+    || tags.length > 0
+    || useGitDiff
+    || inputFile !== undefined
+    || Object.keys(cliOverrides).length > 0;
+  if (modelArg !== undefined && !hasEscalationArgs) {
+    return { code: 0, stdout: `${JSON.stringify(classifyModel(modelArg), null, 2)}\n`, stderr: '' };
+  }
 
   let baseInput: EscalationInput = {};
   if (inputFile !== undefined) {
@@ -565,10 +632,12 @@ function runClassify(args: string[], env: StateRootEnv, platform: NodeJS.Platfor
     }
   }
 
+  const hasPathEvidence = paths.length > 0 || useGitDiff || baseInput.paths !== undefined;
   const merged: EscalationInput = {
     ...baseInput,
     ...cliOverrides,
-    paths: [...(baseInput.paths ?? []), ...gitPaths, ...paths],
+    ...(modelArg !== undefined ? { model: modelArg } : {}),
+    ...(hasPathEvidence ? { paths: [...(baseInput.paths ?? []), ...gitPaths, ...paths] } : {}),
     tags: [...(baseInput.tags ?? []), ...tags],
   };
 
@@ -606,20 +675,25 @@ export function modelsMain(args: string[], env: StateRootEnv = process.env, plat
   const providerArg = options['--provider'];
   const providersArg = options['--providers'];
   const provider = parseProvider(providerArg);
+  const canonicalRole = role === 'design' ? 'ux_design' : role;
   if (command === 'resolve') {
-    if (role !== 'plan-review' && role !== 'implementation' && role !== 'eval-arms' && role !== 'agent' && role !== 'escalation') {
-      return usage(role === undefined ? 'resolve needs --role plan-review|implementation|eval-arms|agent|escalation' : role === 'outside-voice' ? "unknown role 'outside-voice': the outside voice follows the harness, not the model policy (docs/model-policy.md#your-model-preference); use plan-review, implementation, eval-arms, agent or escalation" : `unknown role '${role}': use plan-review, implementation, eval-arms, agent or escalation`, json);
+    if (canonicalRole !== 'plan-review' && canonicalRole !== 'implementation' && canonicalRole !== 'eval-arms' && canonicalRole !== 'agent' && canonicalRole !== 'ux_design' && canonicalRole !== 'escalation') {
+      return usage(role === undefined ? 'resolve needs --role plan-review|implementation|eval-arms|agent|ux_design|design|escalation' : role === 'outside-voice' ? "unknown role 'outside-voice': the outside voice follows the harness, not the model policy (docs/model-policy.md#your-model-preference); use plan-review, implementation, eval-arms, agent, ux_design (alias design) or escalation" : `unknown role '${role}': use plan-review, implementation, eval-arms, agent, ux_design (alias design) or escalation`, json);
     }
-    if (role === 'agent') {
+    if (canonicalRole === 'agent') {
       if (providerArg !== undefined || providersArg !== undefined) return usage('resolve --role agent takes no --provider; the preference names its provider', json);
       return agentResult(env, platform, options['--request'], json);
     }
-    if (role === 'escalation') {
-      if (options['--request'] !== undefined) return usage('--request applies only to --role agent', json);
+    if (canonicalRole === 'ux_design') {
+      if (providerArg !== undefined || providersArg !== undefined) return usage('resolve --role ux_design takes no --provider; the preference names its provider', json);
+      return uxDesignResult(env, platform, options['--request'], json);
+    }
+    if (canonicalRole === 'escalation') {
+      if (options['--request'] !== undefined) return usage('--request applies only to --role agent or --role ux_design', json);
       return escalationRoleResult(env, platform, providersArg ?? providerArg, json);
     }
     if (providersArg !== undefined) return usage('--providers applies only to --role escalation', json);
-    if (options['--request'] !== undefined) return usage('--request applies only to --role agent', json);
+    if (options['--request'] !== undefined) return usage('--request applies only to --role agent or --role ux_design', json);
     const evalGoogleProvider = role === 'eval-arms' && providerArg === 'google';
     if (providerArg !== undefined && !provider && !evalGoogleProvider) return usage(role === 'eval-arms' ? `unknown provider '${providerArg}': use anthropic, google or openai` : `unknown provider '${providerArg}': use anthropic or openai`, json);
     if (role === 'plan-review' && !provider) return usage('resolve --role plan-review needs --provider anthropic|openai (the opposing provider for your host)', json);
@@ -678,7 +752,7 @@ export function modelsMain(args: string[], env: StateRootEnv = process.env, plat
   const code = errors.length ? 1 : 0;
   if (json) {
     const doc = document(command, config, cliSelections, errors, env);
-    return { code, stdout: `${JSON.stringify(command === 'list' ? { ...doc, agent: agentOrError(env, platform) } : doc, null, 2)}\n`, stderr: '' };
+    return { code, stdout: `${JSON.stringify(command === 'list' ? { ...doc, agent: agentOrError(env, platform), ux_design: uxDesignOrError(env, platform) } : doc, null, 2)}\n`, stderr: '' };
   }
   const stdout = command === 'list' ? renderList(config, selections, env, platform) : role === 'eval-arms' ? renderEvalArms(config, cliSelections) : renderResolve(role as ModelRole, config, selections);
   return { code, stdout, stderr: errors.map(renderError).join('') };

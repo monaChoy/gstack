@@ -23,7 +23,7 @@
  *   --pdf <out.pdf> [--paper letter|a4|... | --paper-in WxH] [--margin <len>] [--margin-top <len>] ...
  *                   [--header <html>] [--footer <html>] [--page-numbers] [--tagged] [--outline]
  *                   [--print-background] [--prefer-css-page-size] [--landscape] [--wait-pagedjs]
- *   --screenshot <out> [--width <px>] [--height <px>] [--selector <css>] [--viewport-only] [--jpeg [--quality <n>]]
+ *   --screenshot <out> [--width <px> [--height <px>]] [--selector <css>] [--viewport-only] [--jpeg [--quality <n>]]
  *   --eval <js> [--out <file>]    evaluate in the page (promises awaited); with --out the result is
  *                                 written to the file (strings verbatim, data: URLs decoded to bytes,
  *                                 anything else as JSON); without --out it is printed as EVAL <i>: ...
@@ -52,7 +52,7 @@ import {
 } from '../lib/aside-render';
 import type { VerifyDiagramOptions, VerifyTargetInput } from '../lib/diagram-verify';
 
-const USAGE = 'usage: gstack-render <file.html|file.svg> [--serve-root DIR] [--wait-selector SEL] [--wait-expr JS] [--wait-timeout MS] [--timeout MS] [--quiet] [--verify [--verify-width PX] [--verify-max-pixels N] [--verify-json]] (--pdf OUT [pdf opts] | --screenshot OUT [--width N] [--height N] [--selector CSS] [--jpeg] | --eval JS [--out FILE])...';
+const USAGE = 'usage: gstack-render <file.html|file.svg> [--serve-root DIR] [--wait-selector SEL] [--wait-expr JS] [--wait-timeout MS] [--timeout MS] [--quiet] [--verify [--verify-width PX] [--verify-max-pixels N] [--verify-json]] (--pdf OUT [pdf opts] | --screenshot OUT [--width N [--height N]] [--selector CSS] [--viewport-only] [--jpeg [--quality N]] | --eval JS [--out FILE])...';
 
 const argv = process.argv.slice(2);
 const hasVerifyArg = argv.some((a) => a === '--verify' || a.startsWith('--verify-'));
@@ -92,7 +92,15 @@ const num = (flag: string): number => {
   return v;
 };
 let current: RenderStep | null = null;
-const commit = () => { if (current) spec.steps.push(current); current = null; };
+const commit = () => {
+  if (current) {
+    if (current.kind === 'screenshot' && current.height !== undefined && current.width === undefined) {
+      usage('--height requires --width');
+    }
+    spec.steps.push(current);
+  }
+  current = null;
+};
 const pdfOf = (): PdfStepOptions => {
   if (!current || current.kind !== 'pdf') usage('pdf option given before --pdf');
   current.options ??= {};
@@ -165,8 +173,20 @@ for (; i < argv.length; i++) {
     case '--landscape': pdfOf().landscape = true; break;
     case '--wait-pagedjs': pdfOf().waitForPagedJs = true; break;
     // screenshot options
-    case '--width': shotOf().width = num(a); break;
-    case '--height': shotOf().height = num(a); break;
+    case '--width': {
+      const s = shotOf();
+      const w = num(a);
+      if (w <= 0) usage('--width must be > 0');
+      s.width = w;
+      break;
+    }
+    case '--height': {
+      const s = shotOf();
+      const h = num(a);
+      if (h <= 0) usage('--height must be > 0');
+      s.height = h;
+      break;
+    }
     case '--selector': shotOf().selector = take(a); break;
     case '--viewport-only': shotOf().fullPage = false; break;
     case '--jpeg': shotOf().type = 'jpeg'; break;
@@ -176,7 +196,11 @@ for (; i < argv.length; i++) {
 }
 commit();
 if (verifySubFlagSeen && !verify) usage(`${verifySubFlagSeen} requires --verify`);
-const standaloneSvgVerify = verify && spec.steps.length === 0 && file.toLowerCase().endsWith('.svg');
+const isSvgInput = file.toLowerCase().endsWith('.svg');
+if (verify && isSvgInput && spec.steps.length > 0) {
+  usage('standalone .svg --verify does not accept --pdf, --screenshot, or --eval steps');
+}
+const standaloneSvgVerify = verify && isSvgInput && spec.steps.length === 0;
 if (!standaloneSvgVerify && spec.steps.length === 0) {
   usage('no steps given (--pdf, --screenshot, or --eval)');
 }
@@ -215,7 +239,15 @@ if (standaloneSvgVerify) {
       }
     }
     if (svgOutPaths.length === 0) {
-      fallbackTmpDir = fs.mkdtempSync(path.join(renderTmpDir(), 'verify-fallback-'));
+      try {
+        fallbackTmpDir = fs.mkdtempSync(path.join(renderTmpDir(), 'verify-fallback-'));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.log(`ENGINE=${engine.engine}`);
+        console.error(`ERROR: failed to create verification temp dir: ${msg}`);
+        for (const line of dv.formatVerifySummaryLines(dv.makeErrorSummary(engine.engine, 'verify_io_error'))) console.log(line);
+        process.exit(2);
+      }
       fallbackSvgPath = path.join(fallbackTmpDir, 'window-svg.svg');
       spec.steps.push({
         kind: 'eval',
@@ -225,6 +257,7 @@ if (standaloneSvgVerify) {
     }
   }
 
+  let exitCode = 0;
   try {
     const result = await render(spec);
     // The engine is reported from the RESULT: render() may have fallen back to
@@ -233,42 +266,54 @@ if (standaloneSvgVerify) {
     if (!result.ok) {
       console.error(`ERROR: ${result.error}`);
       if (!quiet) console.error(result.stdout.trim().split('\n').slice(-12).join('\n'));
-      process.exit(verify ? 2 : 1);
-    }
-    for (const out of result.outputs) {
-      if (fallbackSvgPath && out === fallbackSvgPath) continue;
-      console.log(`OK ${out}`);
-    }
-    // EVAL results, PAGE_ERRORS, and SVG-derived verify details are page-controlled
-    // text: fenced like every other page read gstack relays, never instructions.
-    const evalLines = Object.entries(result.evals).map(([idx, text]) => `EVAL ${idx}: ${text}`);
-    const errs = result.stdout.match(/^PAGE_ERRORS=(.+)$/m)?.[1];
-    if (errs && errs !== '[]') evalLines.push(`PAGE_ERRORS=${errs}`);
-
-    if (dv) {
-      const targets: VerifyTargetInput[] = [];
-      if (svgOutPaths.length > 0) {
-        for (const outPath of svgOutPaths) {
-          targets.push({
-            target: outPath,
-            svg: fs.existsSync(outPath) ? fs.readFileSync(outPath, 'utf8') : '',
-          });
-        }
-      } else if (fallbackSvgPath && fs.existsSync(fallbackSvgPath)) {
-        const rawSvg = fs.readFileSync(fallbackSvgPath, 'utf8');
-        if (rawSvg.trim()) targets.push({ target: 'window.__svg', svg: rawSvg });
-      }
-      const verified = await dv.verifySvgTargets(targets, { ...verifyOpts, timeoutMs: spec.timeoutMs });
-      if (verified.renderError) console.error(`ERROR: ${verified.renderError}`);
-      for (const line of dv.formatVerifySummaryLines(verified.summary)) console.log(line);
-      const untrustedLines = [...evalLines, ...dv.formatVerifyDetailLines(verified.summary)];
-      if (verifyJson) untrustedLines.push(dv.formatVerifyJsonLine(verified.summary));
-      emitUntrustedBlock(untrustedLines);
-      if (verified.summary.exitCode !== 0) process.exit(verified.summary.exitCode);
+      exitCode = verify ? 2 : 1;
     } else {
-      emitUntrustedBlock(evalLines);
+      for (const out of result.outputs) {
+        if (fallbackSvgPath && out === fallbackSvgPath) continue;
+        console.log(`OK ${out}`);
+      }
+      // EVAL results, PAGE_ERRORS, and SVG-derived verify details are page-controlled
+      // text: fenced like every other page read gstack relays, never instructions.
+      const evalLines = Object.entries(result.evals).map(([idx, text]) => `EVAL ${idx}: ${text}`);
+      const errs = result.stdout.match(/^PAGE_ERRORS=(.+)$/m)?.[1];
+      if (errs && errs !== '[]') evalLines.push(`PAGE_ERRORS=${errs}`);
+
+      if (dv) {
+        const targets: VerifyTargetInput[] = [];
+        let readError: string | null = null;
+        try {
+          if (svgOutPaths.length > 0) {
+            for (const outPath of svgOutPaths) {
+              targets.push({
+                target: outPath,
+                svg: fs.existsSync(outPath) ? fs.readFileSync(outPath, 'utf8') : '',
+              });
+            }
+          } else if (fallbackSvgPath && fs.existsSync(fallbackSvgPath)) {
+            const rawSvg = fs.readFileSync(fallbackSvgPath, 'utf8');
+            if (rawSvg.trim()) targets.push({ target: 'window.__svg', svg: rawSvg });
+          }
+        } catch (err) {
+          readError = err instanceof Error ? err.message : String(err);
+        }
+        const verified = readError
+          ? {
+              summary: dv.makeErrorSummary(result.engine ?? engine.engine, 'svg_read_failed'),
+              renderError: `failed to read rendered SVG output: ${readError}`,
+            }
+          : await dv.verifySvgTargets(targets, { ...verifyOpts, timeoutMs: spec.timeoutMs });
+        if (verified.renderError) console.error(`ERROR: ${verified.renderError}`);
+        for (const line of dv.formatVerifySummaryLines(verified.summary)) console.log(line);
+        const untrustedLines = [...evalLines, ...dv.formatVerifyDetailLines(verified.summary)];
+        if (verifyJson) untrustedLines.push(dv.formatVerifyJsonLine(verified.summary));
+        emitUntrustedBlock(untrustedLines);
+        if (verified.summary.exitCode !== 0) exitCode = verified.summary.exitCode;
+      } else {
+        emitUntrustedBlock(evalLines);
+      }
     }
   } finally {
     if (fallbackTmpDir) fs.rmSync(fallbackTmpDir, { recursive: true, force: true });
   }
+  if (exitCode !== 0) process.exit(exitCode);
 }

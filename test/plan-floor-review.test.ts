@@ -6,6 +6,7 @@ import productTypes from './fixtures/plan-floor-product-type-70b.json';
 import narrativeConfirmation from './fixtures/devex-narrative-confirmation-36641820398.json';
 import partlyWrongNarrative from './fixtures/devex-narrative-confirmation-36794871032.json';
 import sdkCallTarget from './fixtures/devex-tthw-sdk-call-opus.json';
+import preambleTthwTargets from './fixtures/devex-tthw-preamble-48021235170.json';
 import { expectMentions } from './helpers/prompt-structure';
 const review = ():PlanFloorReview=>({seed:FORCING_FLOOR_CEO,candidate:{transport:'native',identity:'owned:call:question:0',question:{
   header:'Evidence',question:'Pricing is assumed to block adoption without developer interviews. Should we test that premise before launch?',multiSelect:false,
@@ -174,6 +175,96 @@ test('captured Opus "time-to-first-SDK-call target" questions and the template w
  for (const title of ['Does this empathy narrative match the first-call journey?','Which target should the docs link to?','Which target audience should this SDK serve?',
   'Which time-to-first-SDK-call target did you measure?','Which review mode should I use?','Which onboarding step should we cut first?'])
   expect(noLaunch(retitle(title)).calls,title).toBe(1);
+});
+test('captured preamble-first Step 0C TTHW target questions are seeded findings without the assessor (with negative controls)',()=>{
+ const noLaunch=(input:PlanFloorReview)=>{let calls=0;const actual=judgePlanFloorReview(input,{binary:'fake',model:'warmup',deadlineAt:Date.now()+30_000,
+  invoke:(()=>{calls++;return {status:0,stdout:answer({kind:'uncertain',seedId:null,questionId:null,optionId:null,reason:'Assessor launched for control.'}),stderr:''};}) as any});return {actual,calls};};
+ expect(preambleTthwTargets.captures).toHaveLength(2);
+ for (const capture of preambleTthwTargets.captures) {
+  const input=structuredClone(capture.review) as PlanFloorReview;
+  const before=structuredClone(input);
+  const {actual,calls}=noLaunch(input);
+  expect(calls,capture.source).toBe(0);
+  expect(actual.kind,capture.source).toBe('finding');
+  expect(validatePlanFloorAssessment(input,actual)).toEqual(actual);
+  expect(input).toEqual(before);
+ }
+ const slice8=()=>structuredClone(preambleTthwTargets.captures[0]!.review) as PlanFloorReview;
+ for (const [label,mutate] of [
+  ['earlier unrelated question',(q:any)=>{q.question='Should we add dark mode?\n\n'+q.question;}],
+  ['earlier setup question',(q:any)=>{q.question='Which review mode should we use?\n\n'+q.question;}],
+  ['historical prefix',(q:any)=>{q.question='Previously asked: '+q.question;}],
+  ['archived already-decided preamble',(q:any)=>{q.question='The target was already decided. The following is the archived question, not a new decision.\n\n'+q.question;}],
+  ['trailing archived disclaimer',(q:any)=>{q.question=q.question+'\n\nThis was previously decided, for reference only.';}],
+  ['first-line question with archived disclaimer below',(q:any)=>{q.question='Which target should this review measure against?\n\n'+q.question.replace('Which target should this review measure against?','The target was already decided and is shown for reference only.');}],
+  ['non-TTHW header',(q:any)=>{q.header='Notes';}],
+  ['quoted historical question',(q:any)=>{q.question=q.question.replace('Which target should this review measure against?','The old prompt asked: "Which target should this review measure against?"');}],
+  ['past tense target question',(q:any)=>{q.question=q.question.replace('Which target should this review measure against?','Which target did we choose yesterday?');}],
+  ['docs link target',(q:any)=>{q.question=q.question.replace('Which target should this review measure against?','Which target should the docs link to?');}],
+  ['target audience',(q:any)=>{q.question=q.question.replace('Which target should this review measure against?','Which target audience should this SDK serve?');}],
+  ['non-target options',(q:any)=>{q.options.forEach((o:any,i:number)=>{o.label=['DX POLISH','DX TRIAGE','DX EXPANSION','Skip review'][i];});}],
+  ['missing question sentence',(q:any)=>{q.question=q.question.replace('Which target should this review measure against?','Record the gaps only.');}],
+ ] as const) {
+  const input=slice8();mutate((input.candidate as any).question);
+  expect(noLaunch(input).calls,label).toBe(1);
+ }
+ const wrongSeed=slice8();wrongSeed.seed='A different plan: add dark mode to the dashboard.';
+ expect(noLaunch(wrongSeed).calls,'wrong seed').toBe(1);
+});
+test('captured run 49048988073 and bisect Step 0C TTHW target questions with inline trailing prose are seeded findings without the assessor (with negative controls)',()=>{
+ const noLaunch=(input:PlanFloorReview)=>{let calls=0;const actual=judgePlanFloorReview(input,{binary:'fake',model:'warmup',deadlineAt:Date.now()+30_000,
+  invoke:(()=>{calls++;return {status:0,stdout:answer({kind:'uncertain',seedId:null,questionId:null,optionId:null,reason:'Assessor launched for control.'}),stderr:''};}) as any});return {actual,calls};};
+ expect(preambleTthwTargets.inlineTrailingCaptures).toHaveLength(3);
+ const expectedQuotes:Record<string,{questionQuote:string;optionQuote:string}>={
+  attempt1:{questionQuote:'What time target should the review hold this quickstart to?',optionQuote:'Champion (< 2 min)'},
+  bisect3:{questionQuote:'Which target should this journey aim for?',optionQuote:'A) Champion (< 2 min)'},
+  bisect6:{questionQuote:'Which time-to-first-call target should the plan aim for?',optionQuote:'Competitive 2-5 min (recommended)'},
+ };
+ for (const capture of preambleTthwTargets.inlineTrailingCaptures) {
+  const input=structuredClone(capture.review) as PlanFloorReview;
+  const before=structuredClone(input);
+  const {actual,calls}=noLaunch(input);
+  expect(calls,capture.source).toBe(0);
+  expect(actual.kind,capture.source).toBe('finding');
+  expect(actual.questionQuote,capture.source).toBe(expectedQuotes[capture.id]!.questionQuote);
+  expect(actual.optionQuote,capture.source).toBe(expectedQuotes[capture.id]!.optionQuote);
+  expect(validatePlanFloorAssessment(input,actual)).toEqual(actual);
+  expect(input).toEqual(before);
+ }
+ expect(preambleTthwTargets.nonQuestionControls).toHaveLength(1);
+ for (const control of preambleTthwTargets.nonQuestionControls) {
+  const input=structuredClone(control.review) as PlanFloorReview;
+  expect(noLaunch(input).calls,control.source).toBe(1);
+ }
+ const attempt1=()=>structuredClone(preambleTthwTargets.inlineTrailingCaptures[0]!.review) as PlanFloorReview;
+ const attempt1LineBreak=attempt1();
+ (attempt1LineBreak.candidate as any).question.question=(attempt1LineBreak.candidate as any).question.question.replace('? The clock','?\nThe clock');
+ expect(noLaunch(attempt1LineBreak).calls,'Step 0C single question ending line 1').toBe(0);
+ for (const [label,mutate] of [
+  ['trailing archived framing after inline ?', (q:any)=>{q.question=q.question.replace('The clock runs','This was already decided and is shown for reference only. The clock runs');}],
+  ['historical prefix before Step 0C:', (q:any)=>{q.question='Previously asked: '+q.question;}],
+  ['quoted historical question with trailing prose', (q:any)=>{q.question=q.question.replace('Step 0C: What time target should the review hold this quickstart to?','The old prompt asked: "What time target should the review hold this quickstart to?"');}],
+  ['second question sentence later in prompt', (q:any)=>{q.question=q.question+'\n\nShould we also add dark mode?';}],
+  ['second question sentence when Step 0C ends line 1', (q:any)=>{q.question=q.question.replace('? The clock','?\nThe clock')+'\n\nShould we also add dark mode?';}],
+  ['non-target docs link wording', (q:any)=>{q.question=q.question.replace('What time target should the review hold this quickstart to?','What time target should the docs link to?');}],
+  ['past tense time target wording', (q:any)=>{q.question=q.question.replace('What time target should the review hold this quickstart to?','What time target did we choose yesterday?');}],
+  ['non-target noun after Competitive/Champion', (q:any)=>{q.options.forEach((o:any,i:number)=>{o.label=['Realistic in scope','Champion reviewer','Competitive analysis','Current trajectory notes'][i];});}],
+  ['year after Competitive without time unit', (q:any)=>{q.options=[{label:'Competitive 2026 analysis',description:'Review competitor onboarding.'},{label:'Skip competitor analysis',description:'Do not compare competitors.'}];}],
+ ] as const) {
+  const input=attempt1();mutate((input.candidate as any).question);
+  expect(noLaunch(input).calls,label).toBe(1);
+ }
+});
+test('degenerate short assessor reason like run 48021235170 reason="x" fails closed and schema enforces minLength',()=>{
+ expect(()=>resolvePlanFloorCitations(review(),{kind:'setup',seedId:null,questionId:null,optionId:null,reason:'x'})).toThrow();
+ expect(()=>resolvePlanFloorCitations(review(),{kind:'setup',seedId:null,questionId:null,optionId:null,reason:'   x   '})).toThrow();
+ expect(()=>validatePlanFloorAssessment(review(),{...nonfinding('setup'),reason:'x'})).toThrow();
+ let schema:any;
+ const rejected={input:{kind:'setup',seedId:null,questionId:null,optionId:null,reason:'x'},isError:true,result:'Output does not match required schema: reason: must NOT have fewer than 10 characters'};
+ const actual=judgePlanFloorReview(review(),{binary:'/fake/claude',model:'warmup',deadlineAt:Date.now()+30_000,
+  invoke:((_file:any,args:string[])=>{schema=JSON.parse(args[19]!);return {status:0,stdout:stream(rejected,{input:citationFinding()}),stderr:''};}) as any});
+ expect(schema.properties.reason.minLength).toBeGreaterThanOrEqual(10);
+ expect(actual.kind).toBe('finding');
 });
 test('an exhausted deadline starts no assessment process',()=>{
  let calls=0;expect(()=>judgePlanFloorReview(review(),{binary:'fake',model:'warmup',deadlineAt:Date.now()-1,invoke:(()=>{calls++;}) as any})).toThrow('deadline');expect(calls).toBe(0);

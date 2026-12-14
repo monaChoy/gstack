@@ -10,7 +10,7 @@ test('replacing the shipped catalog changes role choices, not eval rulers, overl
   try {
     const files = [
       'lib/model-catalog.ts', 'lib/model-families.ts', 'lib/model-policy.ts', 'lib/model-policy-notice.ts', 'lib/state-root.ts',
-      'lib/eval-model.ts', 'lib/claude-code.ts', 'lib/claude-bin.ts', 'lib/claude-code-windows-job.ts', 'lib/process-tree.ts',
+      'lib/eval-model.ts', 'lib/claude-code.ts', 'lib/claude-bin.ts', 'lib/claude-code-windows-job.ts', 'lib/process-tree.ts', 'lib/time-budget.ts',
       'lib/outside-review-result.ts', 'lib/autoplan-reconcile.ts', 'lib/gate-outcomes.ts',
       'lib/design-catalog.ts', 'scripts/resolve-codex-generation-model.ts', 'scripts/models.ts',
       'scripts/resolvers/constants.ts', 'scripts/resolvers/model-overlay.ts',
@@ -62,10 +62,10 @@ console.log(JSON.stringify({
       return JSON.parse(result.stdout);
     };
     const before = inspect();
-    expect(before.roles).toEqual(['claude-fable-5-2', 'gpt-6.2-astra', 'claude-opus-5-5', 'gpt-6.2-sol']);
+    expect(before.roles).toEqual(['claude-fable-5-2', 'gpt-6.3-astra', 'claude-opus-5-5', 'gpt-6.2-sol']);
     expect(before.independent).toMatchObject({
-      claudeRuler: 'claude-opus-5-5', claudeJudge: 'claude-fable-5-2', openaiRuler: 'gpt-6.2-astra', capture: 'claude-opus-5-5',
-      judge: 'claude-fable-5-2', codexExec: 'gpt-6.2-astra', codexReview: 'gpt-6.2-astra', codexOverlay: 'gpt-6-astra',
+      claudeRuler: 'claude-opus-5-5', claudeJudge: 'claude-fable-5-2', openaiRuler: 'gpt-6.3-astra', capture: 'claude-opus-5-5',
+      judge: 'claude-fable-5-2', codexExec: 'gpt-6.3-astra', codexReview: 'gpt-6.3-astra', codexOverlay: 'gpt-6-astra',
     });
     expect(before.independent.claudeArgs.some((arg: string) => arg.startsWith('--model'))).toBe(false);
     const catalog = path.join(root, 'lib/model-catalog.ts');
