@@ -18,6 +18,8 @@ import { matchesAny, resolveBaseBranch } from './ship-policy';
 import { absorbedByBase, baseHolds, boundedPaths, comparePath, contextPacket, gateEditedPaths, isTestCode, PACKET_SECTION_CAP, readScopedReview, touchedPaths, type BoundedKind, type PatchSides } from './ship-patch';
 import { extractReceipt, heldBy, receiptRuns, runId } from './ship-receipt';
 import { finishRun, readRunRecord } from './ship-run-record';
+import { isAuthoritativeForChannel, isLabSession } from './lab-provenance';
+import { releaseReviewProblem, saveFinishReviewContext } from './review-eligibility';
 import { mechanicalPaths, writeMechanicalRecord } from './ship-mechanical';
 import { uidSidecars } from './ship-sidecar';
 import type { MechanicalConstant } from './ship-policy-mechanical';
@@ -50,19 +52,13 @@ export const RELEASE_HELP = `gstack-ship-release — /ship Steps 12 and 15-17 (s
   finish --base <base> --reviewed-tree <tree> [--reviewed-base <sha>] --docs-post <post.json> [--lane <label>=<command>]... [--build <command>]...
          [--trailer <text>] [--docs-rechecked] [--no-lanes-approved] [--context-reviewed <record.json>] [--step-timeout <s>]
          [--host github|gitlab] [--docs-requested <path>... --docs-result <the audit's result JSON>]
-      Step 15's release commit, Step 16 stages 1-4 (your builds, the reviewed-tree route, docs freshness,
-      each lane's receipt run once if stale) and the pregate on the stamped tree; --reviewed-base (the merge base
-      saved with the reviewed tree, or a stack parent's head once the parent landed: REVIEWED_BASE:) routes paths only the base moved, or whose own hunks are unchanged next to moved base context, as base=, and a hunk the base merge spliced as context=;
-      A lane the base branch maps in .gstack/pregate.json ship_lanes_from is carried from a verified CI run at this exact
-      tree, else deferred (EVIDENCE: DEFERRED): the pregate then runs its preflight stage here and its tests stage in accept
+      Release commit, builds, reviewed-tree route, docs freshness, stale lanes and pregate (--reviewed-base routes base/context).
+      finish and post-review push: [--review-run <dir> --review-since <iso> [--legacy-unique-proof]]
   push --branch <branch-name> [--gate-open <n>] [--gate-open-approved] [--host github|gitlab] [--early [--base <base>]] [--step-timeout <s>]
-      Step 17 after its guard block: the saved-branch check, the open-gate check, the sealed guard, the pre-push housekeeping
-      guards (gstack-pregate --stage guards; a pass at HEAD's tree is reused), the idempotency check, git push -u;
+      Step 17: branch, gate, sealed and pre-push guards, idempotency check, git push -u;
       --early (the Phase 2 push before review, so CI runs beside it) also runs pregate's secrets scan on the commits first
   accept --base <base> --lane <label>=<command>... [--wait <s>] [--step-timeout <s>]
-      after push: final-tree CI acceptance. Waits up to --wait seconds (default 170) for the CI run of each mapped profile at
-      the pushed HEAD, carries each mapped lane from that run (a clean tree equal to the run's), reuses or runs the rest,
-      checks every lane FRESH and reruns the pregate on the final tree (its tests stage carries the same run)
+      Wait for final-tree CI (default 170 seconds), carry mapped lanes, check freshness and rerun pregate.
 
 --step-timeout <s> (finish, accept, push): the whole gstack-pregate run's budget, 1 to 86400; unset, the base .gstack/pregate.json
   step_timeout_s applies, else 3600 s; at the limit it is stopped and prints PREGATE: time limit hit with the way out
@@ -291,7 +287,7 @@ function patchBase(cwd: string, baseRef: string, commit: string, parent: string 
 /** The owner's rulings and gate dispositions finish prints with stage 2's route (GST-1537, GST-2491). */
 function printRulings(cwd: string, r: Report, notes: readonly RuledNote[]): void {
   const reviewRows: Record<string, any>[] = bin(cwd, 'gstack-review-read', [], 60_000).stdout.split('\n---CONFIG---')[0].split('\n')
-    .flatMap(l => { try { const v = JSON.parse(l); return v?.skill === 'review' || v?.skill === 'review-fix-check' ? [v] : []; } catch { return []; } });
+    .flatMap(l => { try { const v = JSON.parse(l); return (v?.skill === 'review' || v?.skill === 'review-fix-check') && isAuthoritativeForChannel(v) ? [v] : []; } catch { return []; } });
   for (const n of notes) if (!n.finding.startsWith('edit:')) r.add(`RULED_NOTE: ${ruledNoteText(n)}`);
   for (const d of readGateDispositions(cwd)) r.add(`GATE_DISPOSITION: ${gateDispositionText(d)}${reviewRows.some(v => dispositionedOn(cwd, v, [d]).length) ? '' : ' (no open gate finding at this fingerprint on a review row whose range holds this head; not applied)'}`);
 }
@@ -388,7 +384,7 @@ function route(cwd: string, base: string, reviewed: string, reviewedBase: Review
   for (const p of by.sidecar) r.add(`UID_SIDECAR: ${p} (beside ${uid.proven[p]})`);
   for (const x of uid.refused) r.add(`ROUTE_SIDECAR_REFUSED: ${x.path} ${x.reason} (crew/docs/troubleshooting.md#route-sidecar-refused)`);
   for (const p of by.excluded) r.add(`REVIEW_EXCLUDED: ${p} (origin/${base.replace(/^origin\//, '')}'s review_exclude_paths keeps it out of every reviewer's diff; CI still tests it)`);
-  if (by.behavior.length) { r.stop(`behavior, tests or build inputs changed since review (${short(by.behavior.sort())}): insert 5–11.5 → 12–14 → 16 before Step 17; plan that Step 9 with gstack-review-plan --post-review, which at the round cap plans one read-only full review of the final head (stage 2.1)`); return null; }
+  if (by.behavior.length) { r.stop(`behavior, tests or build inputs changed since review (${short(by.behavior.sort())}): insert 5–11.5 → 12–14 → 16 before Step 17; plan that Step 9 with gstack-review-plan --post-review (stage 2.1)`); return null; }
   const kept = by.mechanical.length || by.sidecar.length ? writeMechanicalRecord(cwd, now, mech.proven, uid.proven) : null;
   if (kept) { r.stop(`the mechanical and sidecar paths cannot be recorded for gstack-ship-receipt write (${kept}): make that directory writable, then rerun finish (stage 2.1)`); return null; }
   const scoped = [...by.context, ...by.tests, ...by.bounded].sort();
@@ -512,12 +508,15 @@ function docsFresh(cwd: string, base: string, postFile: string, moved: readonly 
  */
 export async function finish(argv: readonly string[], cwd: string): Promise<Report> {
   const { flag } = flagReader(argv);
+  const issue = releaseReviewProblem(cwd, argv, true);
+  if (issue) return new Report().stop(issue);
   const plan = finishPlan(cwd, flag('--base')!, flag('--plan'));
   if (plan.failure) return new Report().add(plan.line!).stop(`${plan.failure.message} (${plan.failure.code}); fix: ${plan.failure.fix}`);
   const r = await finishStages(argv, cwd);
   if (plan.line) r.lines.unshift(plan.line);
   if (r.exit !== 0) return r;
   recordFinishPlan(cwd, flag('--plan') ? plan.record : undefined);
+  saveFinishReviewContext(cwd, argv);
   if (readRunRecord(cwd).kind === 'none') return r;
   const branch = git(cwd, ['branch', '--show-current']).stdout.trim();
   const explicitHost = parseGitHost(readHostFlag(argv).value);
@@ -533,7 +532,7 @@ async function finishStages(argv: readonly string[], cwd: string): Promise<Repor
   const base = flag('--base')!;
   const r = new Report();
   const list = lanes(argv) as { label: string; command: string }[];
-  if (flag('--review-loop-exception') !== undefined) return r.stop('--review-loop-exception was removed with fix-check grants (GST-3562 part 4): an edit after the review bound is behavior, so keep it and run /gstack-ship again, or the lane\'s Captain rules it a note (docs/ship-policy.md#ruled-edits)');
+  if (has('--review-loop-exception') || argv.some(a => a.startsWith('--review-loop-exception='))) return r.stop('--review-loop-exception was removed with fix-check grants (GST-3562 part 4): an edit after the review bound is behavior, so route it to the lane\'s Captain to rule as a note or park (docs/ship-policy.md#ruled-edits)');
   const policy = shipPolicy(cwd, base);
   if (!commitRelease(cwd, releasePaths(policy, cwd, 'HEAD', base), flag('--trailer'), r)) return r;
   for (const cmd of all('--build')) {
@@ -594,7 +593,7 @@ async function finishStages(argv: readonly string[], cwd: string): Promise<Repor
     const verdict = /^PREGATE: (.+?) tree=/m.exec(pg.stdout + pg.stderr)?.[1] ?? `unreadable (exit ${pg.status})`;
     r.add(`PREGATE: preflight ${verdict} on the stamped tree (the tests stage runs in accept, carried from CI)`);
     if (!/^(pass|warn)/.test(verdict)) return r.stop(`pregate preflight ${verdict} on the stamped tree: fix it, then rerun finish`);
-    return r.next(`Step 16 stage 5, then Step 17's guard block and gstack-ship-release push; then gstack-ship-release accept --base ${base} ${laneArgs} carries ${deferred.join(', ')} from CI at the pushed head`);
+    return r.next(`Step 16 stage 5, then Step 17 (or Step 18-H handoff when unattended); once pushed, gstack-ship-release accept --base ${base} ${laneArgs} carries ${deferred.join(', ')} from CI at the pushed head`);
   }
   const v = bin(cwd, 'gstack-pregate', ['verify', '--base', base], 60_000);
   if (v.status === 0) r.add('PREGATE: verify ok on the stamped tree');
@@ -609,7 +608,7 @@ async function finishStages(argv: readonly string[], cwd: string): Promise<Repor
     r.add(`PREGATE: ${verdict} (rerun on the stamped tree)`);
     if (!/^(pass|warn|requires-remote cleared)/.test(verdict)) return r.stop(`pregate ${verdict} on the stamped tree: fix it${/uncleared/.test(verdict) ? ', or gstack-pregate clear with the remote run URL' : ''}, then rerun finish`);
   }
-  return r.next(`Step 16 stage 5: paste these results and the two-line honesty inventory, then run Step 17's guard block and gstack-ship-release push`);
+  return r.next(`Step 16 stage 5: paste these results and the two-line honesty inventory, then follow Step 17 (unattended runs skip push and go to Step 18)`);
 }
 
 /**
@@ -726,14 +725,17 @@ export async function push(argv: readonly string[], cwd: string): Promise<Report
 async function pushOnce(argv: readonly string[], cwd: string, r: Report): Promise<string> {
   const { flag, has } = flagReader(argv);
   const refuse = (what: string, code: PushFailure = 'PUSH_REFUSED') => { r.stop(what); return pushFailedLine(code); };
+  if (isLabSession(process.env)) return refuse('LAB_PR_MUTATION_REFUSED: refusing git push from an experimental lab session; roll back to stable gstack before pushing to origin');
+  if (process.env.GSTACK_SESSION_KIND === 'unattended') return refuse('UNATTENDED_SHIP: no push, no new PR; hand off via Step 18-H (.gstack/tmp/ship-receipt.md) so the parent pushes at the verified head');
   const branch = git(cwd, ['branch', '--show-current']).stdout.trim();
   if (!branch) return refuse('detached HEAD: push needs the feature branch');
   if (branch !== flag('--branch')) return refuse(`HEAD is on ${branch}, not the branch Step 1 saved (${flag('--branch')}): check out the saved branch, then rerun push`);
+  const issue = !has('--early') && releaseReviewProblem(cwd, argv);
+  if (issue) return refuse(issue);
   const guard = bin(cwd, 'gstack-config', ['get', 'redact_prepush_hook'], 30_000).stdout.trim() || 'false';
   const prompted = fs.existsSync(path.join(resolveStateRoot(process.env), '.redact-prepush-prompted'));
-  const deferred = guard !== 'true' && !prompted && process.env.GSTACK_SESSION_KIND === 'unattended';
-  r.add(`REDACT_PREPUSH: ${guard} prompted=${prompted ? 'yes' : 'no'}${deferred ? ' deferred=unattended' : ''}`);
-  if (guard !== 'true' && !prompted && !deferred) return refuse('Step 17\'s one-time pre-push guard offer is unanswered: run the guard block and ask it, then rerun push');
+  r.add(`REDACT_PREPUSH: ${guard} prompted=${prompted ? 'yes' : 'no'}`);
+  if (guard !== 'true' && !prompted) return refuse('Step 17\'s one-time pre-push guard offer is unanswered: run the guard block and ask it, then rerun push');
   const gateOpen = Number(flag('--gate-open') ?? '0');
   if (gateOpen > 0) {
     const explicitHost = parseGitHost(readHostFlag(argv).value);

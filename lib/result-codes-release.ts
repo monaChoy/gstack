@@ -745,7 +745,7 @@ export const RELEASE_RESULT_CODES = {
   // GST-3053: gstack-ship-release push's last line, `PUSH: failed reason=<code>` (docs/unattended.md#push-line).
   PUSH_REFUSED: {
     anchor: 'push-refused', doc: 'crew/docs/troubleshooting.md',
-    summary: 'gstack-ship-release push stopped before git push ran (a usage error, the wrong branch, the unanswered pre-push offer, open gate findings on a ready PR, sealed output, the secrets scan, the pre-push guards or a branch name that is not plain words), so nothing was pushed',
+    summary: 'gstack-ship-release push stopped before git push ran (an unattended session, a usage error, the wrong branch, the unanswered pre-push offer, open gate findings on a ready PR, sealed output, the secrets scan, the pre-push guards or a branch name that is not plain words), so nothing was pushed',
     fix: 'follow the STOP: line above it, then rerun gstack-ship-release push',
   },
   PUSH_REJECTED: {
@@ -772,5 +772,15 @@ export const RELEASE_RESULT_CODES = {
     anchor: 'stage-resume-stale-tree', doc: 'crew/docs/troubleshooting.md',
     summary: 'HEAD^{tree} changed or the working tree has uncommitted tracked edits since prior review stages were bound, so prior functional credit is invalidated (zero stale credit)',
     fix: 'commit or revert tracked working-tree edits and start a fresh review pass on the current committed tree before writing a receipt',
+  },
+  REVIEW_FINISH_TOKEN_MISSING: {
+    anchor: 'review-finish-token-missing', doc: 'crew/docs/troubleshooting.md',
+    summary: 'a completed /ship review row was logged without --finish <token>, so its reviewed tree cannot be verified',
+    fix: 'pass --finish <REVIEW_START token> from gstack-review-log --start review (or pass-manifest.json log_starts) and rerun gstack-review-log',
+  },
+  REVIEW_HYBRID_FINDINGS_REFUSED: {
+    anchor: 'review-hybrid-findings-refused', doc: 'crew/docs/troubleshooting.md',
+    summary: 'gstack-review-log received both --findings <file> and inline findings in the JSON payload; combining both creates a hybrid derived row that downstream gates reject',
+    fix: 'omit inline findings when passing --findings <file> (or drop --findings to log inline findings) and rerun with the preserved start token',
   },
 } as const satisfies Record<string, ResultCode>;
